@@ -253,30 +253,26 @@ cp /tmp/pzfb_out/zombie/core/Color*.class "$PZ/zombie/core/"
 - For higher performance, `fbFill`-style direct ByteBuffer writes (no file I/O) could sustain 60fps easily.
 - A future `fbSetPixels(texture, luaTable)` or similar could bypass file I/O entirely if Kahlua can pass arrays to Java efficiently.
 
-## Distribution / Installation Problem
+## Distribution / Installation (Solved — v1.6.0, revised v1.7.3)
 
-### Current State
-The patched `Color*.class` files (Color.class, Color$1.class, Color$2.class, Color$3.class) must be placed in the PZ install directory at `<PZ>/zombie/core/`. PZ does NOT load .class files from mod directories — the classpath is `"."` (install dir) + `projectzomboid.jar` only.
+The patched `Color*.class` files (12 files: `Color.class` + 11 inner classes) must land in the PZ install directory at `<PZ>/zombie/core/`. PZ does NOT load .class files from mod directories — the classpath is `"."` (install dir) + `projectzomboid.jar` only, and a JVM restart is required to pick up new classes.
 
-This means the current install is two steps:
-1. Copy 4 class files to PZ install directory
-2. Enable the Lua mod from Workshop
+**How Workshop distribution works:**
+1. Steam Workshop **blocks uploads** of `.class`, `.bat`, `.sh`, and `.exe` files. The class files ship inside the mod as `42/media/pzfb/Color*.dat`.
+2. On game start, `PZFBInit.lua` checks `Color.fbPing()`. If missing (or major.minor version-stale vs `mod.info`), it generates a platform-specific install script that copies the `.dat` files to `<PZ>/zombie/core/` renamed to `.class`, and shows a panel pointing at it.
+3. User runs the script and restarts PZ.
 
-### Goal: One-Click Workshop Install
-For a proper Steam Workshop release, the mod needs to work without manual file copying.
+**PZ 42.20 Lua file-write allowlist (first stable B42, 2026-07-29):**
+- `getFileWriter(name, createIfNull, append)` refuses any extension not in `LuaManager.ALLOWED_FILE_EXTENSIONS = Set.of("ini","cfg","txt","log","json")` (`json` added in 42.20.1) — it **silently returns nil**: no error, no console output. Extension match is case-sensitive lowercase (`getFileExtension` does not lowercase). It also rejects paths containing `..`.
+- `getModFileWriter(modId, name, createIfNull, append)` has **no extension allowlist** (verified in 42.20.2 decompile) — writes into the mod's `common/` directory (`ChooseGameInfo.getModDetails(modId).getCommonDir()`), creating parent dirs. Rejects `..`, empty, and absolute filenames.
+- `getFileReader` / `getFileInput` gained only the `..` check — no extension allowlist on reads.
+- Script generation is therefore three-tier (v1.7.3): `getFileWriter` `.bat`/`.sh` (pre-42.20) → `getModFileWriter` into `common/` (42.20+) → `getFileWriter` `.txt` fallback (universal; bash runs it as-is on Linux, Windows users rename it).
+- Risk note: `getModFileWriter`'s exemption looks like an oversight in TIS's hardening. If a future patch closes it, the `.txt` fallback tier still works.
 
-### Possible Solutions to Investigate
-1. **Lua-side auto-deploy:** On game start, a Lua script copies the .class files from the mod's media directory to the PZ install directory. Would require a game restart to take effect (classes loaded at JVM startup). Could detect if deployment is needed and prompt the user.
-
-2. **PZ's `-classpath` or `-cp` manipulation:** The native launcher (`ProjectZomboid64`) reads `ProjectZomboid64.json` for classpath. If mod directories could be added to this JSON, or if there's an environment variable override, class files could stay in the mod directory.
-
-3. **Java agent / instrumentation:** A Java agent can modify classes at load time. If PZ supports `-javaagent` JVM args, an agent could intercept Color class loading and inject our methods without replacing the file on disk.
-
-4. **Custom classloader hook:** If PZ's code has any mod-loading hook that touches the classloader, we could exploit it to add our mod directory to the class search path.
-
-5. **Self-extracting on first run:** The Lua mod detects the classes aren't deployed, extracts them from a bundled location (e.g., base64-encoded in a Lua string or as a binary file in media/), writes them to the PZ install dir, and prompts for restart. Ugly but functional.
-
-The fresh instance should investigate these approaches. The TrueVideo author's approach is the strongest lead — if he claimed Workshop-only distribution, one of these methods works.
+**Shell gotchas learned the hard way (v1.7.3):**
+- Java inner-class filenames contain `$`. In generated **bash** scripts they must be single-quoted: `"$SRC_DIR/Color$1.dat"` expands `$1` (script argument) and silently becomes `Color.dat`. This broke every runtime-generated Linux install from 1.6.0 to 1.7.2 — only `Color.class` was actually copied, `fbPing` still worked, and the crash surfaced later at first framebuffer use. In `.bat` files `$` is literal — Windows was never affected.
+- Under `set -e`, a `var=$(grep ...)` assignment aborts the script when grep finds nothing (non-zero exit). The libraryfolders.vdf scan uses `sed -n` instead.
+- `ISButton` onclick handlers receive `(target, button, ...)` — target FIRST. Assuming button-first silently breaks handlers (a top-level panel has no `.parent`).
 
 ## Input Capture System (v2.0 — Solved)
 

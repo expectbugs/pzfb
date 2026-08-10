@@ -9,13 +9,13 @@ PZFB is a **library mod**. It provides the framebuffer API that other mods use a
 ### From Steam Workshop
 
 1. Subscribe to **Video Framebuffer** on the Steam Workshop
-2. Run the install script (one-time setup):
-   - **Linux:** Open a terminal in the mod folder and run `bash install.sh`
-   - **Windows:** Double-click `install.bat` in the mod folder
-3. Restart Project Zomboid
-4. Enable "Video Framebuffer" in the mod list
+2. Enable "Video Framebuffer" in the mod list and start a game — a red **"Setup Required"** panel appears
+3. Run the install script the panel points you to (one-time setup):
+   - **PZ 42.20+:** the script is generated inside the mod's `common/` folder — use the panel's **Copy Path** button, then paste the path into Explorer's address bar and run it (Windows) or run `bash "<path>"` in a terminal (Linux). A `pzfb_install.txt` fallback copy is also written to `Zomboid/Lua/` (Linux: `bash` it as-is; Windows: rename to `.bat` first)
+   - **Older PZ builds:** the script lands in `Zomboid/Lua/` as `pzfb_install.bat` / `pzfb_install.sh`
+4. Restart Project Zomboid
 
-The install script copies 4 small Java class files to your PZ install directory. This is required because PZ's mod system doesn't load Java classes from mod folders.
+The install script copies 12 small Java class files to your PZ install directory. This is required because PZ's mod system doesn't load Java classes from mod folders. (Why the extra hop: Steam Workshop blocks uploading `.class`/`.bat`/`.sh` files, and PZ 42.20's Lua sandbox only writes allowlisted file extensions — see `docs/TECHNICAL.md`.)
 
 ### From GitHub
 
@@ -217,10 +217,13 @@ Requires Java 25 JDK (PZ B42 uses class file version 69.0).
 ## FAQ
 
 **Q: The game says "PZFB: Java class files not installed"**
-A: Run the install script (`install.sh` or `install.bat`) and restart PZ.
+A: Run the install script and restart PZ. Workshop users: the setup panel shows where the auto-generated script is (see Installation above). GitHub users: `install.sh` / `install.bat` from the repo.
 
 **Q: After a PZ update, PZFB stopped working**
-A: Steam updates can overwrite the class files. Run the install script again and restart.
+A: PZ updates can change the game classes the patched `Color` was built against. Re-run the install script (after a PZFB update ships rebuilt files) and restart. If the setup panel appears, follow it.
+
+**Q: The panel says a script was generated, but there's no .bat/.sh in Zomboid/Lua**
+A: You're on PZ 42.20+ — its Lua sandbox refuses to write `.bat`/`.sh` files there. PZFB 1.7.3+ writes the script into the mod's `common/` folder instead (full path shown on the panel, with a Copy Path button) plus a `pzfb_install.txt` fallback in `Zomboid/Lua/`. On PZFB ≤ 1.7.2 no script is generated at all on 42.20 — update PZFB.
 
 **Q: Can I use multiple framebuffers?**
 A: Yes. Each `PZFB.create()` call returns an independent framebuffer. Create as many as you need.
