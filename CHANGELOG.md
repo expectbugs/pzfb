@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.4 (2026-08-11)
+
+Lua-only hotfix for a 1.7.3 regression. Class files unchanged.
+
+- **Fixed:** The generated `pzfb_install.bat` aborted immediately with `<path> was unexpected at this time.` for anyone whose Steam lives under `C:\Program Files (x86)` — i.e. the default install, so most Windows users. The source-files check added in 1.7.3 expanded `%SRC_DIR%` unquoted inside a parenthesized `if (...)` block; cmd expands `%VAR%` at parse time, so the `)` in `(x86)` closed the block early and cmd aborted at parse — nothing was installed, regardless of whether the check would have passed. The check is now goto-style with the echoed path quoted; no `%VAR%` is expanded inside any `(...)` block anywhere in the script (the pre-42.20 `.bat` tier and the Windows `.txt` fallback carried the same block and are fixed by the same change; the Linux `.sh` was never affected).
+- **Changed:** `setlocal enabledelayedexpansion` → plain `setlocal` in the generated `.bat`. Delayed expansion was never used (vestigial since 1.6.0), and leaving it on corrupts paths containing `!` at parse time.
+- Test suite now runs the generated `.bat` under wine against a full default-install simulation (mod and PZ both under `Program Files (x86)`), both success and missing-source paths — the 1.7.3 suite only used parenthesis-free fake paths, which is how this slipped through.
+
 ## 1.7.3 (2026-08-10)
 
 Lua-only release — class files are unchanged (still report 1.7.0; the 1.7.1+ patch-skew tolerance means existing installs are not prompted to re-run the installer).

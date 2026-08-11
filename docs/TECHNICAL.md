@@ -269,8 +269,10 @@ The patched `Color*.class` files (12 files: `Color.class` + 11 inner classes) mu
 - Script generation is therefore three-tier (v1.7.3): `getFileWriter` `.bat`/`.sh` (pre-42.20) → `getModFileWriter` into `common/` (42.20+) → `getFileWriter` `.txt` fallback (universal; bash runs it as-is on Linux, Windows users rename it).
 - Risk note: `getModFileWriter`'s exemption looks like an oversight in TIS's hardening. If a future patch closes it, the `.txt` fallback tier still works.
 
-**Shell gotchas learned the hard way (v1.7.3):**
+**Shell gotchas learned the hard way (v1.7.3–1.7.4):**
 - Java inner-class filenames contain `$`. In generated **bash** scripts they must be single-quoted: `"$SRC_DIR/Color$1.dat"` expands `$1` (script argument) and silently becomes `Color.dat`. This broke every runtime-generated Linux install from 1.6.0 to 1.7.2 — only `Color.class` was actually copied, `fbPing` still worked, and the crash surfaced later at first framebuffer use. In `.bat` files `$` is literal — Windows was never affected.
+- In generated **.bat** scripts, never expand `%VAR%` unquoted inside a parenthesized `(...)` block. cmd expands `%VAR%` at PARSE time for the whole block, so a path containing `(x86)` closes the block at its `)` and real cmd aborts the entire script with `<rest of path> was unexpected at this time.` (v1.7.3 regression, hit every default `C:\Program Files (x86)` Steam install). Quoted expansions (`"%VAR%"`) inside blocks are parse-safe; goto-style flow avoids blocks entirely. Wine's cmd only warns and recovers — it is NOT a faithful parser oracle; test paren paths explicitly.
+- Don't `setlocal enabledelayedexpansion` unless `!var!` is actually used — with it enabled, cmd eats `!` characters out of expanded paths at parse time.
 - Under `set -e`, a `var=$(grep ...)` assignment aborts the script when grep finds nothing (non-zero exit). The libraryfolders.vdf scan uses `sed -n` instead.
 - `ISButton` onclick handlers receive `(target, button, ...)` — target FIRST. Assuming button-first silently breaks handlers (a top-level panel has no `.parent`).
 

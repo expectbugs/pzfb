@@ -54,17 +54,23 @@ local function buildWindowsScriptLines(datDir)
     add("chcp 65001 >nul")
     add("REM PZFB Auto-Generated Installer")
     add("REM Copies PZFB class files from the mod folder into the PZ install directory.")
-    add("setlocal enabledelayedexpansion")
+    -- Plain setlocal: delayed expansion is unused, and when enabled it eats
+    -- "!" characters out of paths at parse time.
+    add("setlocal")
     add("")
     add("set \"SRC_DIR=" .. datDir .. "\"")
     add("")
-    add("if not exist \"%SRC_DIR%\\Color.dat\" (")
-    add("    echo ERROR: Mod data files not found at:")
-    add("    echo   %SRC_DIR%")
-    add("    echo Launch Project Zomboid once to regenerate this script, or reinstall the mod.")
-    add("    pause")
-    add("    exit /b 1")
-    add(")")
+    -- goto-style, NOT a parenthesized block: %SRC_DIR% almost always contains
+    -- "(x86)", and cmd expands %VAR% at parse time — an unquoted ")" inside a
+    -- (...) block closes the block early and real cmd aborts with
+    -- "<rest of path> was unexpected at this time."
+    add("if exist \"%SRC_DIR%\\Color.dat\" goto :srcok")
+    add("echo ERROR: Mod data files not found at:")
+    add("echo \"%SRC_DIR%\"")
+    add("echo Launch Project Zomboid once to regenerate this script, or reinstall the mod.")
+    add("pause")
+    add("exit /b 1")
+    add(":srcok")
     add("")
     add("REM Auto-detect PZ install directory")
     add("REM Windows: projectzomboid.jar sits directly in ProjectZomboid\\ (no inner projectzomboid subdir)")
