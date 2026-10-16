@@ -1,6 +1,12 @@
--- PZFB Test Script
+-- PZFB Test Script (debug mode only)
 -- HOME: create framebuffer in a resizable window
 -- END: destroy framebuffer and close window
+--
+-- 1.8.0: the test window is a developer aid and is only armed when Project
+-- Zomboid runs in debug mode (the -debug launch option), the same gate vanilla
+-- uses for its debug-only UI (client/PZAPI/ui/debugUIHook.lua: getDebug()).
+-- Before 1.8.0 every PZFB user without PZVP had HOME/END live in-game.
+-- Dependent mods can still set PZFB.TEST_DISABLED = true to turn it off.
 
 require "PZFB/PZFBApi"
 require "ISUI/ISCollapsableWindow"
@@ -138,7 +144,15 @@ local function onKeyPressed(key)
     end
 end
 
-Events.OnKeyPressed.Add(onKeyPressed)
-if not PZFB.TEST_DISABLED then
-    print("[PZFB TEST] Keys: HOME=create, END=destroy")
+-- getDebug() is a Kahlua global (LuaManager$GlobalObject.getDebug: Core.debug
+-- or server debug). Debug mode is fixed at launch, so decide once at load.
+local debugMode = (getDebug ~= nil) and (getDebug() == true)
+
+if debugMode then
+    -- PZFB.TEST_DISABLED is re-checked inside onKeyPressed because dependents
+    -- (PZVP) set it after this file has loaded.
+    Events.OnKeyPressed.Add(onKeyPressed)
+    print("[PZFB TEST] Debug mode: HOME=create test window, END=destroy (PZFB.TEST_DISABLED turns this off)")
+else
+    print("[PZFB TEST] Test window off (only available with the -debug launch option)")
 end

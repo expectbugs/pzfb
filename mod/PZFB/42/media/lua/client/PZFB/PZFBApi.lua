@@ -24,6 +24,50 @@ function PZFB.getVersion()
     return PZFB.VERSION
 end
 
+-- === Sessions (1.8.0 class files, API level 2) ===
+--
+-- The game/stream ring buffer is ONE shared slot. Every gameStart/gameStartArgs/streamStart
+-- claims it with a new session id (one counter shared by games and streams). Store the id
+-- your mod received and use the scoped stop / frame calls so closing your window can never
+-- kill another mod's game or video. With 1.7.x class files the id is nil and everything
+-- falls back to the legacy unconditional behavior.
+
+local _sessionsSupported = nil -- cached once the check has actually run
+
+--- Do the deployed class files support session ids (fbApiLevel() >= 2)?
+--- Feature detection: a missing static method on an exposed class is a Kahlua error, hence pcall.
+--- @return boolean
+function PZFB.hasSessions()
+    if not PZFB.AVAILABLE then return false end
+    if _sessionsSupported == nil then
+        local ok, level = pcall(function() return Color.fbApiLevel() end)
+        if ok and type(level) == "number" and level >= 2 then
+            _sessionsSupported = true
+        else
+            _sessionsSupported = false
+        end
+    end
+    return _sessionsSupported
+end
+
+--- Id of the session currently occupying the shared slot (0 = none).
+--- @return number|nil current id, or nil when sessions are unsupported
+function PZFB.sessionId()
+    if not PZFB.hasSessions() then return nil end
+    return Color.fbSessionId()
+end
+
+--- Does `id` still own the shared slot?
+--- Returns true when sessions are unsupported or id == nil (legacy behavior),
+--- so callers can always write `if PZFB.ownsSession(myId) then ... end`.
+--- @param id number|nil session id returned by gameStart/gameStartArgs/streamStart
+--- @return boolean
+function PZFB.ownsSession(id)
+    if id == nil then return true end
+    if not PZFB.hasSessions() then return true end
+    return Color.fbSessionId() == id
+end
+
 --- Create a framebuffer with NEAREST filtering (pixel-perfect for emulators/pixel art).
 --- GL texture allocation is async — poll isReady() before drawing or filling.
 --- @param width number pixel width
@@ -288,18 +332,30 @@ end
 
 -- === Streaming Video/Audio Playback ===
 
---- Start streaming video.
+--- Start streaming video. Ends whatever game/stream session currently owns the shared slot.
 --- @param inputPath string absolute path to video file
 --- @param qualityScale number 0.0-1.0 fraction of source resolution (1.0 = full)
---- @param bufferFrames number frames in ring buffer (default 60)
+--- @param bufferFrames number frames in ring buffer (default 120)
+--- @return number|nil session id (1.8.0 class files), nil with 1.7.x class files or when unavailable
 function PZFB.streamStart(inputPath, qualityScale, bufferFrames)
-    if not PZFB.AVAILABLE then return end
-    Color.fbStreamStart(inputPath, qualityScale or 1.0, bufferFrames or 120)
+    if not PZFB.AVAILABLE then return nil end
+    local id = Color.fbStreamStart(inputPath, qualityScale or 1.0, bufferFrames or 120)
+    if PZFB.hasSessions() then return id end
+    return nil
 end
 
-function PZFB.streamFrame(fb, frameIndex)
+--- Upload ring-buffer frame `frameIndex` into fb. Frames whose byte size is not
+--- fb.width*fb.height*4 are refused (returns false).
+--- @param fb table framebuffer handle
+--- @param frameIndex number absolute frame index
+--- @param id number|nil session id: when given (and supported) the upload only happens if id owns the slot
+--- @return boolean true if an upload was queued
+function PZFB.streamFrame(fb, frameIndex, id)
     if not fb or not fb.texture then return false end
     if not PZFB.AVAILABLE then return false end
+    if id ~= nil and PZFB.hasSessions() then
+        return Color.fbStreamFrameSession(fb.texture, frameIndex, id)
+    end
     return Color.fbStreamFrame(fb.texture, frameIndex)
 end
 
@@ -308,8 +364,17 @@ function PZFB.streamSeek(timeSec)
     Color.fbStreamSeek(timeSec)
 end
 
-function PZFB.streamStop()
+--- Stop streaming.
+--- id == nil: legacy unconditional stop of the current stream session.
+--- id given + sessions supported: stops only if id owns the slot (returns true/false).
+--- id given + 1.7.x class files: legacy unconditional stop.
+--- @param id number|nil session id from streamStart
+--- @return boolean|nil
+function PZFB.streamStop(id)
     if not PZFB.AVAILABLE then return end
+    if id ~= nil and PZFB.hasSessions() then
+        return Color.fbStreamStopSession(id)
+    end
     Color.fbStreamStop()
 end
 
@@ -375,9 +440,13 @@ end
 
 -- === Game process (bidirectional I/O for interactive applications) ===
 
+--- Launch a game process (legacy quoted-string args). Ends whatever session owns the shared slot.
+--- @return number|nil session id (1.8.0 class files), nil with 1.7.x class files or when unavailable
 function PZFB.gameStart(binaryPath, width, height, extraArgs)
-    if not PZFB.AVAILABLE then return end
-    Color.fbGameStart(binaryPath, width, height, extraArgs or "")
+    if not PZFB.AVAILABLE then return nil end
+    local id = Color.fbGameStart(binaryPath, width, height, extraArgs or "")
+    if PZFB.hasSessions() then return id end
+    return nil
 end
 
 -- Preferred form (1.7.0+): pass arguments as a Lua table to bypass quote-parsing.
@@ -385,9 +454,12 @@ end
 -- backslashes, and Unicode all pass through without escaping. Use this for any
 -- path derived from user input (Windows usernames with spaces, OneDrive-redirected
 -- Documents folders, ROM paths with apostrophes, etc.).
+--- @return number|nil session id (1.8.0 class files), nil with 1.7.x class files or when unavailable
 function PZFB.gameStartArgs(binaryPath, width, height, argv)
-    if not PZFB.AVAILABLE then return end
-    Color.fbGameStartArgv(binaryPath, width, height, argv or {})
+    if not PZFB.AVAILABLE then return nil end
+    local id = Color.fbGameStartArgv(binaryPath, width, height, argv or {})
+    if PZFB.hasSessions() then return id end
+    return nil
 end
 
 function PZFB.gameSendInput(keycode, pressed)
@@ -410,7 +482,17 @@ function PZFB.gameError()
     return Color.fbGameError()
 end
 
-function PZFB.gameStop()
+--- Stop the game process (graceful: stdin EOF, broken pipe, SIGTERM on Unix, force-kill after ~1.5 s;
+--- all off the Lua thread — this call returns immediately).
+--- id == nil: legacy unconditional stop of the current game session.
+--- id given + sessions supported: stops only if id owns the slot (returns true/false).
+--- id given + 1.7.x class files: legacy unconditional stop.
+--- @param id number|nil session id from gameStart/gameStartArgs
+--- @return boolean|nil
+function PZFB.gameStop(id)
     if not PZFB.AVAILABLE then return end
+    if id ~= nil and PZFB.hasSessions() then
+        return Color.fbGameStopSession(id)
+    end
     Color.fbGameStop()
 end

@@ -3,6 +3,17 @@
 -- When class files are missing (or stale after a Workshop update), generates
 -- a platform-specific install script and shows the user where to run it.
 --
+-- Timing (1.8.0): detection runs when this file is loaded, i.e. during PZ's
+-- Lua boot (GameWindow.init -> LuaManager.LoadDirBase), so PZFB.AVAILABLE is
+-- correct before any event fires. The install scripts are generated right
+-- away as well. The setup panel is shown on the MAIN MENU (OnMainMenuEnter —
+-- a mod enabled in the main-menu mod list has its client Lua loaded at boot;
+-- Core.ResetLua after a mod-list change also fires OnMainMenuEnter) and again
+-- when a game starts (OnGameStart), once per context per Lua environment.
+-- Returning to the menu or changing mods re-runs all Lua (LuaManager.init), so
+-- a fresh environment shows it again — the class files cannot have appeared
+-- in between without a restart anyway.
+--
 -- PZ 42.20+ (first stable B42, 2026-07-29): getFileWriter() only writes files
 -- with an allowlisted extension (ini/cfg/txt/log/json) and SILENTLY returns
 -- nil for anything else, so pzfb_install.bat/.sh can no longer be written to
@@ -11,12 +22,18 @@
 --   1. getFileWriter("pzfb_install.bat"/".sh")  — PZ builds before 42.20
 --   2. getModFileWriter() into the mod's common/ folder — PZ 42.20+
 --   3. getFileWriter("pzfb_install.txt") — allowed on every build; Linux runs
---      it with bash directly, Windows users rename it to .bat
+--      it with bash directly, Windows users rename it to .bat. Always written
+--      whenever tier 1 failed, even if tier 2 succeeded.
+
+require "ISUI/ISPanel"
+require "ISUI/ISButton"
 
 PZFB = PZFB or {}
 PZFB.AVAILABLE = false
 PZFB.VERSION = nil
 PZFB._checked = false
+PZFB._promptShown = {}      -- context ("menu"/"game") -> true once the panel was shown
+PZFB._installPrepared = false
 
 local function isWindows()
     return getFileSeparator() == "\\"
@@ -40,10 +57,12 @@ local function findDatDir()
     return nil
 end
 
+-- Must match class_files/ exactly (1.8.0: Color + 9 anonymous inner classes).
+-- Regenerate this list whenever Color.java gains or loses an anonymous class.
 local datFiles = {
     "Color.dat", "Color$1.dat", "Color$2.dat", "Color$3.dat",
-    "Color$4.dat", "Color$5.dat", "Color$6.dat", "Color$6$1.dat",
-    "Color$7.dat", "Color$8.dat", "Color$9.dat", "Color$10.dat",
+    "Color$4.dat", "Color$5.dat", "Color$6.dat", "Color$7.dat",
+    "Color$8.dat", "Color$9.dat",
 }
 
 local function buildWindowsScriptLines(datDir)
@@ -193,9 +212,13 @@ end
 -- Generate the install script. Attempts, in order:
 --   1. getFileWriter .bat/.sh into <Zomboid>/Lua (PZ < 42.20)
 --   2. getModFileWriter .bat/.sh into the mod's common/ dir (PZ 42.20+)
---   3. getFileWriter .txt into <Zomboid>/Lua (allowed on all builds)
--- Returns { primary = entry, fallback = entry|nil } or nil.
+--   3. getFileWriter .txt into <Zomboid>/Lua (allowed on all builds). Always
+--      attempted when tier 1 failed — even if tier 2 succeeded — so there is a
+--      second copy for users who cannot find or run the one in common/.
+-- Returns nil only when the mod's data folder cannot be resolved; otherwise
+-- { primary = entry|nil, fallback = entry|nil, notes = {string...} }.
 -- entry = { path = display path, name = filename, kind = "bat"|"sh"|"txt", loc = "luadir"|"moddir" }
+-- notes = one human-readable line for every tier that did NOT produce a file.
 local function generateInstallScript()
     local sep = getFileSeparator()
     local windows = isWindows()
@@ -209,32 +232,44 @@ local function generateInstallScript()
     local scriptName = windows and "pzfb_install.bat" or "pzfb_install.sh"
     local scriptKind = windows and "bat" or "sh"
     local luaDirDisplay = windows and "%USERPROFILE%\\Zomboid\\Lua\\" or "~/Zomboid/Lua/"
+    local notes = {}
 
-    local function tryWrite(writer)
+    local function tryWrite(writer, label)
         if not writer then return false end
-        local ok = pcall(function()
+        local ok, err = pcall(function()
             for _, line in ipairs(lines) do
                 writer:writeln(line)
             end
         end)
         pcall(function() writer:close() end)
+        if not ok then
+            table.insert(notes, "Writing " .. label .. " failed: " .. tostring(err))
+        end
         return ok
     end
 
     -- Tier 1: legacy location. 42.20+ silently returns nil for .bat/.sh.
-    if tryWrite(getFileWriter(scriptName, true, false)) then
+    if tryWrite(getFileWriter(scriptName, true, false), luaDirDisplay .. scriptName) then
         return {
             primary = { path = luaDirDisplay .. scriptName, name = scriptName,
                         kind = scriptKind, loc = "luadir" },
+            notes = notes,
         }
     end
+    table.insert(notes, "Not written: " .. luaDirDisplay .. scriptName
+        .. " (this PZ build only lets mods write .ini/.cfg/.txt/.log/.json there)")
 
-    local result = {}
+    local result = { notes = notes }
 
     -- Tier 2: 42.20+ — the mod's common/ folder has no extension allowlist.
     if getModFileWriter then
         local ok, w = pcall(function() return getModFileWriter("PZFB", scriptName, true, false) end)
-        if ok and tryWrite(w) then
+        if not ok then
+            table.insert(notes, "getModFileWriter failed: " .. tostring(w))
+        elseif not w then
+            table.insert(notes, "Not written: <PZFB mod folder>" .. sep .. "common" .. sep .. scriptName
+                .. " (getModFileWriter returned nothing — mod folder not writable, or mod ID lookup failed)")
+        elseif tryWrite(w, "<PZFB mod folder>" .. sep .. "common" .. sep .. scriptName) then
             local commonDir = nil
             local modInfo = getModInfoByID("PZFB")
             if modInfo then
@@ -253,10 +288,13 @@ local function generateInstallScript()
             end
             result.primary = { path = path, name = scriptName, kind = scriptKind, loc = "moddir" }
         end
+    else
+        table.insert(notes, "getModFileWriter does not exist on this PZ build")
     end
 
     -- Tier 3: .txt fallback (txt is on the 42.20 allowlist; lowercase required).
-    if tryWrite(getFileWriter("pzfb_install.txt", true, false)) then
+    -- Always attempted here, whether or not tier 2 succeeded.
+    if tryWrite(getFileWriter("pzfb_install.txt", true, false), luaDirDisplay .. "pzfb_install.txt") then
         local entry = { path = luaDirDisplay .. "pzfb_install.txt", name = "pzfb_install.txt",
                         kind = "txt", loc = "luadir" }
         if result.primary then
@@ -264,9 +302,11 @@ local function generateInstallScript()
         else
             result.primary = entry
         end
+    else
+        table.insert(notes, "Not written: " .. luaDirDisplay .. "pzfb_install.txt"
+            .. " (is your Zomboid folder writable?)")
     end
 
-    if not result.primary then return nil end
     return result
 end
 
@@ -302,23 +342,79 @@ local function instructionLines(entry, windows, forPanel)
     return out
 end
 
-local function checkDeployment()
+-- Public static members of the vanilla zombie.core.Color class as Kahlua
+-- exposes them in the global `Color` table (PZ 42.21: 17 colour constants and
+-- 19 static methods — LuaJavaClassExposer.exposeStatics adds every public
+-- static method and field), plus Kahlua's own `class` and `new` entries.
+-- Only used for diagnostics when Color.fbPing is missing: members outside this
+-- set that are not PZFB's fb* methods mean somebody ELSE's modified
+-- Color.class sits in <PZ>/zombie/core/ (another class-replacing mod, which
+-- overwrote or moved PZFB's copy). A newer PZ build adding a static to Color
+-- would also land here, so this is reported as a hint, never as a hard error.
+local VANILLA_COLOR_MEMBERS = {
+    class = true, new = true,
+    transparent = true, white = true, yellow = true, red = true, purple = true,
+    blue = true, green = true, black = true, gray = true, cyan = true,
+    darkGray = true, lightGray = true, pink = true, orange = true, magenta = true,
+    darkGreen = true, lightGreen = true,
+    abgrToColor = true, colorToABGR = true, multiplyABGR = true, multiplyBGR = true,
+    blendBGR = true, blendABGR = true, tintABGR = true, lerpABGR = true,
+    getAlphaChannelFromABGR = true, getBlueChannelFromABGR = true,
+    getGreenChannelFromABGR = true, getRedChannelFromABGR = true,
+    setAlphaChannelToABGR = true, setBlueChannelToABGR = true,
+    setGreenChannelToABGR = true, setRedChannelToABGR = true,
+    random = true, decode = true, HSBtoRGB = true,
+}
+
+local function unknownColorMembers()
+    local out = {}
+    local ok = pcall(function()
+        for k, _ in pairs(Color) do
+            local name = tostring(k)
+            if not VANILLA_COLOR_MEMBERS[name] and string.sub(name, 1, 2) ~= "fb" then
+                table.insert(out, name)
+            end
+        end
+    end)
+    if not ok then return {} end
+    table.sort(out)
+    return out
+end
+
+-- "major.minor" of a version string ("1.7.4" -> "1.7"); "" for nil/empty.
+local function majMinor(v)
+    if not v or v == "" then return "" end
+    local maj, min = string.match(v, "^(%d+)%.(%d+)")
+    if maj and min then return maj .. "." .. min end
+    return v
+end
+
+-- Detect the deployed class files. Runs once per Lua environment, at load
+-- time (bottom of this file), so PZFB.AVAILABLE / PZFB.VERSION are valid
+-- before any event fires and dependents can read them from file-level code.
+-- Pure detection: no file writes, no UI, no console spam (prepareInstall()
+-- does the reporting).
+local function detect()
     if PZFB._checked then return end
     PZFB._checked = true
 
-    local windows = isWindows()
+    -- mod.info is authoritative for the mod version (covers Lua-only updates).
+    local modInfo = getModInfoByID("PZFB")
+    if modInfo then
+        local okd, d = pcall(function() return modInfo:getDir() end)
+        if okd and d then PZFB._modDir = tostring(d) end
+        local okv, v = pcall(function() return modInfo:getModVersion() end)
+        if okv and v and v ~= "" then PZFB.VERSION = v end
+    end
+
     local ok, result = pcall(function() return Color.fbPing() end)
-    if ok and result then
+    local ping = (ok and result) and tostring(result) or nil
+
+    if ping and string.match(ping, "^PZFB ") then
         PZFB.AVAILABLE = true
-        -- Read version from mod.info (authoritative, covers Lua-only updates)
-        local modInfo = getModInfoByID("PZFB")
-        if modInfo then
-            PZFB.VERSION = modInfo:getModVersion()
-        end
-        if not PZFB.VERSION or PZFB.VERSION == "" then
-            local ver = tostring(result)
-            PZFB.VERSION = ver:match("PZFB (.+)") or ver
-        end
+        local pingVer = string.match(ping, "^PZFB (.+)") or ""
+        PZFB._classVersion = pingVer
+        if not PZFB.VERSION then PZFB.VERSION = pingVer end
         -- Compare the class-file's reported version to the mod.info version.
         -- A mismatch means Workshop pushed new mod files but the user hasn't
         -- re-run the install script yet — the deployed bytecode is stale.
@@ -328,59 +424,117 @@ local function checkDeployment()
         -- class file satisfies any 1.7.x mod release without forcing every
         -- subscriber to re-run the install script. Minor (1.7 → 1.8) and major
         -- bumps still surface the "Update Required" panel.
-        local pingVer = tostring(result):match("PZFB (.+)") or ""
-        PZFB._classVersion = pingVer
-        local function _majMinor(v)
-            if not v or v == "" then return "" end
-            local maj, min = string.match(v, "^(%d+)%.(%d+)")
-            if maj and min then return maj .. "." .. min end
-            return v
-        end
-        local pingMM = _majMinor(pingVer)
-        local modMM  = _majMinor(PZFB.VERSION)
+        local pingMM = majMinor(pingVer)
+        local modMM  = majMinor(PZFB.VERSION)
         if pingMM ~= "" and modMM ~= "" and pingMM ~= modMM then
             PZFB._needsUpdate = true
-            PZFB._installScripts = generateInstallScript()
-            PZFB._installScript = PZFB._installScripts and PZFB._installScripts.primary.path or nil
-            print("[PZFB] Video Framebuffer v" .. PZFB.VERSION
-                  .. " — class files out of date (v" .. pingVer .. ").")
-            if PZFB._installScripts then
-                print("[PZFB] Install script regenerated: " .. PZFB._installScripts.primary.path)
-                for _, line in ipairs(instructionLines(PZFB._installScripts.primary, windows)) do
-                    print("[PZFB] " .. line)
-                end
-                if PZFB._installScripts.fallback then
-                    print("[PZFB] Fallback copy: " .. PZFB._installScripts.fallback.path)
-                end
-            end
+        end
+        return
+    end
+
+    PZFB.AVAILABLE = false
+    if ping then
+        -- Color.fbPing exists but did not answer "PZFB <version>": not ours.
+        PZFB._foreignPing = ping
+    end
+    PZFB._unknownColorMembers = unknownColorMembers()
+    -- PZ_Optimization (Workshop 3805285544) installs loose Lua into the game
+    -- folder (media/lua/client/pzopt/, loaded before any mod) that defines this
+    -- global; its own install helper uses the same check. Its AOT "warm-start
+    -- cache" (on by default) removes "." from the launcher classpath and packs
+    -- loose classes into its own jar one launch late — see prepareInstall().
+    PZFB._pzoptPresent = (PzoptUpdateDialog ~= nil)
+end
+
+-- Generate the install scripts (once per Lua environment) and print the full
+-- situation report to the console, so console.txt alone tells a user (or
+-- someone helping them) exactly what is installed, where the scripts went and
+-- what to do next. Runs at load time right after detect().
+local function prepareInstall()
+    if PZFB._installPrepared then return end
+    PZFB._installPrepared = true
+
+    local windows = isWindows()
+    local modVer = PZFB.VERSION or "?"
+    local classVer = PZFB._classVersion or "?"
+    local function P(s) print("[PZFB] " .. s) end
+
+    if PZFB.AVAILABLE and not PZFB._needsUpdate then
+        -- "active", not "in zombie/core": under PZ_Optimization's AOT mode the
+        -- class is served from its pzopt/aot/pzopt.jar instead of the loose file.
+        P("Video Framebuffer v" .. modVer .. " loaded (class files v" .. classVer .. " active).")
+        return
+    end
+
+    PZFB._installScripts = generateInstallScript()
+    local scripts = PZFB._installScripts
+    local primary = scripts and scripts.primary or nil
+    local fallback = scripts and scripts.fallback or nil
+    PZFB._installScript = primary and primary.path or nil
+
+    P("============================================================")
+    if PZFB._needsUpdate then
+        P("Video Framebuffer v" .. modVer .. ": class files are OUT OF DATE (installed v" .. classVer
+          .. ", this mod version needs v" .. majMinor(modVer) .. ".x).")
+        P("The Workshop update shipped new class files. Re-run the install script, then restart Project Zomboid.")
+    else
+        if PZFB._foreignPing then
+            P("Video Framebuffer v" .. modVer .. ": Color.fbPing exists but is not PZFB's (it returned '"
+              .. PZFB._foreignPing .. "'). A different modified Color.class is installed.")
         else
-            print("[PZFB] Video Framebuffer v" .. PZFB.VERSION .. " loaded.")
+            P("Video Framebuffer v" .. modVer .. ": class files are NOT installed (Color.fbPing is missing).")
+        end
+        P("Mods built on PZFB (PZVP, PZEMU, PZDOOM, ...) cannot work until they are installed.")
+    end
+    local unknown = PZFB._unknownColorMembers
+    if unknown and #unknown > 0 then
+        P("NOTE: zombie.core.Color has members PZFB does not know: " .. table.concat(unknown, ", "))
+        P("      Another mod that replaces game classes has probably put its own zombie/core/Color.class into the")
+        P("      PZ install folder. Two mods cannot both replace the same class: whichever installer ran last wins")
+        P("      and the other's file is overwritten or moved aside. Remove that mod's class files (or stop using")
+        P("      it) before installing PZFB, or PZFB will keep 'not detecting' its install.")
+    end
+    if PZFB._pzoptPresent then
+        P("NOTE: PZ Optimization is installed. Its 'Warm-start cache (Java AOT)' option (ON by default) packs the")
+        P("      loose class files in the PZ folder into pzopt/aot/pzopt.jar and takes '.' off the Java classpath,")
+        P("      so PZFB's class files are only picked up on the SECOND launch after you install or update them.")
+        P("      Launch Project Zomboid once more WITHOUT re-running the installer. (Or turn that option off in")
+        P("      Options > PZ Optimization > Boot.)")
+    end
+    if PZFB._modDir then
+        P("PZFB mod folder: " .. PZFB._modDir)
+    end
+    if primary then
+        P("Install script: " .. primary.path)
+        for _, line in ipairs(instructionLines(primary, windows)) do
+            P("  -> " .. line)
+        end
+        if fallback then
+            P("Fallback copy (same script, saved as .txt): " .. fallback.path)
+            for _, line in ipairs(instructionLines(fallback, windows)) do
+                P("  -> " .. line)
+            end
         end
     else
-        PZFB.AVAILABLE = false
-        -- Generate install script for user
-        PZFB._installScripts = generateInstallScript()
-        PZFB._installScript = PZFB._installScripts and PZFB._installScripts.primary.path or nil
-        if PZFB._installScripts then
-            print("[PZFB] WARNING: Class files not deployed. Framebuffer unavailable.")
-            print("[PZFB] Install script generated: " .. PZFB._installScripts.primary.path)
-            for _, line in ipairs(instructionLines(PZFB._installScripts.primary, windows)) do
-                print("[PZFB] " .. line)
-            end
-            if PZFB._installScripts.fallback then
-                print("[PZFB] Fallback copy: " .. PZFB._installScripts.fallback.path)
-            end
-            print("[PZFB] Restart Project Zomboid after running it.")
-        else
-            local datDir = findDatDir()
-            print("[PZFB] WARNING: Class files not deployed and could not generate an install script.")
-            if datDir then
-                print("[PZFB] Manual install: rename each Color*.dat in " .. datDir
-                      .. " to .class and copy them into <PZ install>/zombie/core/")
-            end
-            print("[PZFB] See the Steam Workshop page for detailed instructions.")
+        P("WARNING: no install script could be written on this PZ build.")
+    end
+    if scripts and scripts.notes then
+        for _, n in ipairs(scripts.notes) do
+            P("  (" .. n .. ")")
         end
     end
+    local datDir = findDatDir()
+    if datDir then
+        if windows then datDir = datDir:gsub("/", "\\") end
+        P("Class files (as .dat) are in: " .. datDir)
+        P("Manual alternative: rename each Color*.dat there to .class and copy them into <PZ install>"
+          .. (windows and "\\zombie\\core\\" or "/zombie/core/"))
+    else
+        P("WARNING: getModInfoByID('PZFB') returned nothing — the mod folder could not be resolved, so no script was written.")
+    end
+    P("A setup panel with these paths is shown on the main menu and again when a game starts.")
+    P("Restart Project Zomboid after installing.")
+    P("============================================================")
 end
 
 -- Split a long path into display lines, breaking after separators when possible.
@@ -407,7 +561,11 @@ local function wrapPath(path, maxChars)
     return parts
 end
 
-local function showInstallPrompt()
+-- Build and show the setup/update panel. Safe on the main menu as well as in
+-- game: it uses no player object, only ISPanel/ISButton, getCore() screen size,
+-- UIManager and Clipboard — the same calls vanilla MainScreen.lua makes for its
+-- own popups at OnMainMenuEnter. context is "menu" or "game" (display only).
+local function showInstallPrompt(context)
     -- Show when class files are missing (first install) OR when class files
     -- are stale relative to the mod version (post-Workshop-update re-install).
     if PZFB.AVAILABLE and not PZFB._needsUpdate then return end
@@ -431,11 +589,23 @@ local function showInstallPrompt()
             table.insert(fallbackLines, l)
         end
     end
+    local foreignLines = {}
+    if PZFB._foreignPing or (PZFB._unknownColorMembers and #PZFB._unknownColorMembers > 0) then
+        table.insert(foreignLines, "Another mod's modified Color.class seems to be installed in the PZ folder.")
+        table.insert(foreignLines, "Two mods cannot replace the same class - remove its class files first (see console.txt).")
+    end
+    if PZFB._pzoptPresent and not upgrade then
+        table.insert(foreignLines, "PZ Optimization detected: its warm-start cache picks up new class files one launch late.")
+        table.insert(foreignLines, "Already ran the installer? Just start PZ once more (don't reinstall). Details in console.txt.")
+    end
+    local contextLine = (context == "menu")
+        and "This panel also appears when a game starts, until the class files are installed."
+        or  "This panel also appears on the main menu, until the class files are installed."
 
     local w = 640
     local lineH = 20
     local textLines = 2 + (primary and 1 or 1)
-        + #pathLines + #instrLines + #fallbackLines + 2
+        + #pathLines + #instrLines + #fallbackLines + #foreignLines + 3
     local h = 70 + textLines * lineH + 50
     local sx = (getCore():getScreenWidth() - w) / 2
     local sy = (getCore():getScreenHeight() - h) / 2
@@ -496,11 +666,16 @@ local function showInstallPrompt()
             self:drawText("An install script could not be generated on this PZ build.",
                 20, y, 0.8, 0.8, 0.8, 1, UIFont.Small)
             y = y + lineH
-            self:drawText("See the Steam Workshop page for manual install instructions.",
+            self:drawText("See console.txt and the Steam Workshop page for manual install instructions.",
                 20, y, 0.8, 0.8, 0.8, 1, UIFont.Small)
             y = y + lineH
         end
-        self:drawText("The Workshop page has detailed instructions if needed.",
+        for _, line in ipairs(foreignLines) do
+            self:drawText(line, 20, y, 1, 0.6, 0.3, 1, UIFont.Small)
+            y = y + lineH
+        end
+        self:drawText(contextLine, 20, y, 0.5, 0.5, 0.5, 1, UIFont.Small)
+        self:drawText("Details are in console.txt ([PZFB] lines). The Workshop page has step-by-step instructions.",
             20, self.height - 65, 0.5, 0.5, 0.5, 1, UIFont.Small)
     end
 
@@ -529,16 +704,56 @@ local function showInstallPrompt()
     end
 
     panel:addToUIManager()
+    -- UIManager draws in insertion order; on the main menu the full-screen
+    -- MainScreen panel is (re)added by vanilla's own OnMainMenuEnter handler
+    -- just before ours runs. bringToTop() makes sure we are not behind it.
+    panel:bringToTop()
     panel:setVisible(true)
+    PZFB._promptPanel = panel
 end
 
+-- Show the panel at most once per context ("menu" / "game") per Lua
+-- environment. Entering a game from the menu keeps the environment (unless
+-- the save's mod list differs, which triggers Core.ResetLua), so the user sees
+-- it once on the menu and once in game; returning to the menu re-runs all Lua
+-- and starts over.
+local function promptIfNeeded(context)
+    if PZFB.AVAILABLE and not PZFB._needsUpdate then return end
+    if PZFB._promptShown[context] then return end
+    PZFB._promptShown[context] = true
+    showInstallPrompt(context)
+    print("[PZFB] Setup panel shown (" .. context .. "). Install script: "
+          .. tostring(PZFB._installScript or "none written - see the [PZFB] lines above"))
+end
+
+-- Main menu: fired by MainScreenState.enter() at boot and whenever the menu
+-- is re-entered, and by Core.ResetLua() after the mod list changed (so turning
+-- PZFB on in the Mods screen shows the panel right away).
+Events.OnMainMenuEnter.Add(function()
+    local ok, err = pcall(function() promptIfNeeded("menu") end)
+    if not ok then
+        print("[PZFB] ERROR showing install prompt (main menu): " .. tostring(err))
+    end
+end)
+
+-- In game (single player and when joining a server whose mod list has PZFB).
 Events.OnGameStart.Add(function()
-    local ok, err = pcall(checkDeployment)
+    local ok, err = pcall(function() promptIfNeeded("game") end)
+    if not ok then
+        print("[PZFB] ERROR showing install prompt (game start): " .. tostring(err))
+    end
+end)
+
+-- Load-time detection and script generation (see the header comment): this
+-- runs while PZ boots its Lua, before OnGameBoot / OnMainMenuEnter, so
+-- PZFB.AVAILABLE is valid as early as possible.
+do
+    local ok, err = pcall(detect)
     if not ok then
         print("[PZFB] ERROR during deployment check: " .. tostring(err))
     end
-    local ok2, err2 = pcall(showInstallPrompt)
+    local ok2, err2 = pcall(prepareInstall)
     if not ok2 then
-        print("[PZFB] ERROR showing install prompt: " .. tostring(err2))
+        print("[PZFB] ERROR generating install script: " .. tostring(err2))
     end
-end)
+end

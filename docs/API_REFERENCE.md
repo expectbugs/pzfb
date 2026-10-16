@@ -8,6 +8,8 @@ require "PZFB/PZFBApi"
 
 All functions are on the global `PZFB` table. All functions are safe to call even if class files aren't deployed — they return nil/false gracefully.
 
+**Versions.** The Lua API (this file) ships with the mod; the Java side ships as class files the user installs once. They can differ: a user on PZFB 1.8.0 Lua may still have 1.7.0 class files until they re-run the installer. Everything marked *(1.8.0 class files)* below is feature-detected through `PZFB.hasSessions()` and degrades to the 1.7 behaviour otherwise. `PZFB.AVAILABLE` and `PZFB.VERSION` are set when `PZFBInit.lua` loads (1.8.0; previously only at `OnGameStart`), so they are safe to read from file-level code and main-menu handlers.
+
 ---
 
 ## Core API
@@ -17,7 +19,7 @@ All functions are on the global `PZFB` table. All functions are safe to call eve
 Check if PZFB class files are deployed and functional.
 
 - **Returns:** `boolean`
-- **When to use:** Before creating framebuffers, typically in `OnGameStart`.
+- **When to use:** Before creating framebuffers. Valid from load time (1.8.0); `OnGameStart` still works.
 
 ```lua
 Events.OnGameStart.Add(function()
@@ -31,9 +33,58 @@ end)
 
 ### `PZFB.getVersion()`
 
-Get the PZFB version string.
+Get the PZFB version string (from `mod.info`; the class files' own version is what `Color.fbPing()` reports).
 
-- **Returns:** `string|nil` — e.g. `"1.0.0"`, or nil if unavailable.
+- **Returns:** `string|nil` — e.g. `"1.8.0"`, or nil if unavailable.
+
+---
+
+## Sessions *(1.8.0 class files)*
+
+PZFB has **one** shared slot for the game process and the video stream — one ring buffer, one set of status getters. Before 1.8 any mod could call `gameStop()`/`streamStop()` and kill whatever another mod was running, or read another mod's frames into a texture of the wrong size. 1.8 tags every start with a **session id**:
+
+- `gameStart`, `gameStartArgs` and `streamStart` **return the id** (a number > 0; one counter shared by games and streams). The id is returned even if the launch fails — the failed session then owns the slot in status 4 (game) / 5 (stream) with the error set, until it is stopped or replaced.
+- Every start first ends whatever session currently owns the slot (graceful stop, see `gameStop`).
+- Pass the id to `gameStop(id)`, `streamStop(id)` and `streamFrame(fb, idx, id)`: they act only if that id still owns the slot.
+- **Status getters stay global** (`gameStatus()`, `streamStatus()`, `streamWidth()`…). Check `PZFB.ownsSession(id)` before trusting them.
+- Background threads inside PZFB are session-scoped too: a stale reader from a replaced session can no longer write into the new session's buffer or flip its status.
+
+### `PZFB.hasSessions()`
+
+- **Returns:** `boolean` — true iff the deployed class files report `Color.fbApiLevel() >= 2` (pcall-guarded, cached once available). False with 1.7.x class files.
+
+### `PZFB.sessionId()`
+
+- **Returns:** `number|nil` — id currently owning the slot (`0` = none), or `nil` when sessions are unsupported.
+
+### `PZFB.ownsSession(id)`
+
+- **Parameters:** `id` (number|nil) — the id your start call returned.
+- **Returns:** `boolean` — `id == PZFB.sessionId()`. Returns **true** when `id` is nil or sessions are unsupported, so the same code runs unchanged on 1.7 class files.
+
+### Recommended pattern
+
+```lua
+-- start
+self.session = PZFB.gameStartArgs(bin, 256, 240, argv)   -- number on 1.8, nil on 1.7
+
+-- every frame
+if not PZFB.ownsSession(self.session) then
+    -- another mod took the slot: free your texture, show a message, forget the id
+    self.session = nil
+    return
+end
+if PZFB.gameStatus() == 2 then
+    if PZFB.streamFrame(self.fb, idx, self.session) then self.current = idx end
+    -- false means "not uploaded this frame" (not current, or >3 uploads pending): retry
+end
+
+-- close
+PZFB.gameStop(self.session)   -- no-op if the slot is someone else's now
+self.session = nil
+```
+
+Legacy callers that ignore the return values keep working: `gameStop()` / `streamStop()` without an id stop the current session **only if it is of their own kind** (1.8.0 change — a `gameStop()` no longer tears down a video stream and vice versa).
 
 ### `PZFB.create(width, height)`
 
@@ -76,6 +127,7 @@ Fill the entire framebuffer with a solid RGBA color.
   - `b` (number) — blue, 0-255
   - `a` (number) — alpha, 0-255
 - **Note:** The fill is queued to the render thread. Visible on the next frame.
+- **1.8.0:** pixels go into native memory that is freed on the render thread right after the GL upload. At most **3 uploads per framebuffer** may be pending; a fill issued while 3 are queued is dropped (the Java method is void — there is no return value to check). In practice one fill per frame never hits the cap.
 
 ```lua
 PZFB.fill(fb, 255, 0, 0, 255)    -- solid red
@@ -89,7 +141,7 @@ Load raw RGBA pixel data from a file into the framebuffer.
 - **Parameters:**
   - `fb` (table) — framebuffer handle
   - `path` (string) — absolute file path to raw RGBA data
-- **Returns:** `boolean` — true if loaded successfully, false on error
+- **Returns:** `boolean` — true if loaded successfully, false on error. **1.8.0:** also false when the file size ≠ `width * height * 4` (checked before reading) or when 3 uploads are already pending for this framebuffer (retry next frame).
 - **File format:** Raw RGBA bytes, 4 bytes per pixel (R, G, B, A), no header, no compression.
 - **File size:** Must be exactly `width * height * 4` bytes.
 
@@ -116,8 +168,8 @@ Load a single frame from a concatenated raw RGBA file. The file contains multipl
   - `fb` (table) — framebuffer handle
   - `path` (string) — absolute file path to concatenated raw RGBA data
   - `frameIndex` (number) — zero-based frame index
-- **Returns:** `boolean` — true if loaded, false if out of range or error
-- **Note:** Uses `RandomAccessFile` for seeking — does not read the entire file into memory.
+- **Returns:** `boolean` — true if loaded, false if out of range, error, or (1.8.0) 3 uploads already pending
+- **Note:** Reads only the requested frame (`FileChannel.read` at an offset straight into native memory) — does not read the entire file.
 
 ```lua
 -- Play video frames sequentially
@@ -168,7 +220,7 @@ Destroy a framebuffer and free its GL resources.
 
 - **Parameters:**
   - `fb` (table) — framebuffer handle
-- **Note:** Always call this when you're done with a framebuffer to prevent resource leaks.
+- **Note:** Always call this when you're done with a framebuffer to prevent resource leaks. Safe to call before `isReady()` is true (1.8.0: the delete is queued behind the texture's own creation; earlier versions leaked the GL texture in that case).
 
 ---
 
@@ -383,11 +435,55 @@ PZFB.gameStart(gameDir .. "/mygame", 320, 200)
 
 ---
 
+## Streaming Video / Audio (ffmpeg)
+
+Streams a video file through ffmpeg into an in-memory ring buffer of raw RGBA frames (no temp video file) and extracts the audio track to a temporary WAV for the FMOD audio API. This is what PZVP uses. **Requires** ffmpeg + ffprobe on PATH. Shares the one game/stream slot (see Sessions).
+
+### `PZFB.streamStart(path, scale, bufferFrames)`
+
+- **Parameters:**
+  - `path` (string) — absolute path to the video file
+  - `scale` (number) — 0.0–1.0 fraction of the source resolution (default 1.0)
+  - `bufferFrames` (number) — ring-buffer capacity in frames (default 120)
+- **Returns:** `number|nil` — session id *(1.8.0 class files)*, nil otherwise. Returned even if probing fails (status 5 + `streamError()`).
+- **Behaviour:** ends whatever session owns the slot, probes with ffprobe (status 1), starts the frame writer (status 2 once dimensions are known, 3 when the buffer has enough frames, 4 when ffmpeg finished) and the WAV extractor. Create your texture with `createLinear(streamWidth(), streamHeight())` once `streamStatus() >= 2`.
+
+### `PZFB.streamFrame(fb, frameIndex, id)`
+
+Upload ring-buffer frame `frameIndex` (absolute index since the start of the stream) into `fb`.
+
+- **Parameters:**
+  - `fb` (table) — framebuffer handle; its size must equal the stream's frame size (1.8.0 refuses mismatches)
+  - `frameIndex` (number) — absolute frame index; frames more than 10 behind the newest are discarded
+  - `id` (number|nil) — *(1.8.0)* session id; when given and supported, nothing is uploaded unless `id` still owns the slot
+- **Returns:** `boolean` — true if an upload was queued. **False means "not this frame"**: frame not in the buffer yet, wrong session, size mismatch, or 3 uploads already pending. Retry next render; detect "ended" via `streamStatus()`/`ownsSession()`, never via a false return.
+
+### `PZFB.streamSeek(timeSec)`
+
+Restart ffmpeg at `timeSec` (the previous writer thread is retired, not joined). 1.8.0: no-op unless the current session is a stream — only call it when you own the slot.
+
+### `PZFB.streamStop(id)`
+
+- **Parameters:** `id` (number|nil) — *(1.8.0)* with an id and 1.8 class files: stops only if `id` owns the slot (returns `true`/`false`). Without an id: legacy stop of the current session **if it is a stream** (1.8.0: no longer ends a game). Also kills the ffmpeg helpers (off-thread) and deletes the temp WAV.
+
+### Status getters (all **global** — check `ownsSession(id)` first)
+
+| Function | Returns |
+|---|---|
+| `PZFB.streamStatus()` | 0 idle · 1 probing · 2 buffering (dimensions known) · 3 ready · 4 done · 5 error |
+| `PZFB.streamError()` | error text when status is 5 |
+| `PZFB.streamWidth()` / `streamHeight()` | scaled frame size (also set by a running game session) |
+| `PZFB.streamFps()` / `streamDuration()` / `streamTotalFrames()` | from ffprobe |
+| `PZFB.streamBufferStart()` / `streamBufferCount()` | first frame index held and how many — `start + count - 1` is the newest frame (what game consumers show) |
+| `PZFB.streamAudioPath()` / `streamAudioReady()` / `streamAudioDone()` | temp WAV path; ≥ ~2 s extracted; extraction finished (reload the audio then, FMOD caches the length at load) |
+
+---
+
 ## Game Process (Interactive Applications)
 
 Launch an external game binary with bidirectional I/O. The game writes raw RGBA frames to stdout (read into the stream ring buffer) and reads key events from stdin. Frames are uploaded to a texture via `PZFB.streamFrame()`.
 
-**Note:** The game API shares the stream ring buffer. It cannot run simultaneously with `PZFB.streamStart()` — starting one stops the other.
+**Note:** The game API shares the stream ring buffer. It cannot run simultaneously with `PZFB.streamStart()` — starting one stops the other (gracefully, see `gameStop`). Use the session id (1.8.0) so you can tell when that happened to *you*.
 
 ### `PZFB.gameStart(binaryPath, width, height, extraArgs)`
 
@@ -398,7 +494,8 @@ Launch a game process. Legacy string-based form.
   - `width` (number) — frame width in pixels
   - `height` (number) — frame height in pixels
   - `extraArgs` (string|nil) — space-separated additional command line arguments
-- **Note:** Automatically sets the binary's execute permission (Workshop may strip +x). Works inside Steam's pressure-vessel container (uses host linker for absolute paths).
+- **Returns:** `number|nil` — session id *(1.8.0 class files)*, nil on 1.7.x class files or when PZFB is unavailable. Returned even if the launch fails (status 4 + `gameError()`).
+- **Note:** Automatically sets the binary's execute permission (Workshop may strip +x). Works inside Steam's pressure-vessel container (uses the host linker for absolute paths). **1.8.0:** the host-linker path is only used by a Linux JVM — Windows PZ under Proton (which inherits the container variables) used to fail with `CreateProcess error=193`.
 
 > **Important:** `extraArgs` is a single whitespace-separated string. Arguments containing spaces MUST be wrapped in double quotes: `"path with spaces"`. The splitter handles `"..."` only — no nested quotes, no backslash escapes, no single quotes. For any argument derived from user input (ROM paths, Documents folder, usernames with spaces or Unicode), **prefer `PZFB.gameStartArgs()` (1.7.0+)** which bypasses parsing entirely.
 
@@ -411,6 +508,7 @@ Launch a game process with an argv array. Preferred form for any argument that m
   - `width` (number) — frame width in pixels
   - `height` (number) — frame height in pixels
   - `argv` (table|nil) — Lua array (1-based integer keys) of string arguments; each element is passed to the child process verbatim. `nil` and empty table both mean "no extra args".
+- **Returns:** `number|nil` — session id *(1.8.0 class files)*, nil otherwise.
 - **Behaviour:** Identical to `PZFB.gameStart()` once the child process is running — same stdout/stdin wiring, same status states, same `gameSendInput`/`gameStatus`/`gameStop` lifecycle.
 - **Why use this:** Windows usernames with spaces (`C:\Users\Adam Marzello\...`), OneDrive-redirected Documents folders, apostrophes in paths (`O'Brien`), Cyrillic/CJK/accented-Latin usernames all pass through unchanged. No quoting, no escaping.
 
@@ -437,21 +535,25 @@ Send a key event to the game process via stdin.
 
 ### `PZFB.gameIsRunning()`
 
-- **Returns:** `boolean` — true if the game process is alive.
+- **Returns:** `boolean` — true if a game session is active. **1.8.0:** false immediately after a stop, even though the child process may live for up to ~1.5 s more while the reaper gives it time to exit.
 
 ### `PZFB.gameStatus()`
 
-- **Returns:** `number` — 0=idle, 1=starting, 2=running, 3=exited, 4=error
+- **Returns:** `number` — 0=idle, 1=starting, 2=running, 3=exited, 4=error. **Global** — describes whatever session owns the slot; check `PZFB.ownsSession(id)` first.
 
 ### `PZFB.gameError()`
 
-- **Returns:** `string` — error message, or empty string if no error.
+- **Returns:** `string` — error message, or empty string if no error. When a process exits before producing a frame, the last lines of its stderr are included.
 
-### `PZFB.gameStop()`
+### `PZFB.gameStop(id)`
 
-Kill the game process and free all resources. Safe to call multiple times.
+Stop the game process and free all resources. Safe to call multiple times.
 
-> **Auto-cleanup (1.7.0+):** `gameStop()` is also invoked automatically by a JVM shutdown hook when PZ exits normally, so consumers don't need to call it in every exit path. Caveat: the hook does not run on SIGKILL, power loss, or Windows Task Manager "End task" — for those cases, the child process will still survive until next PZ launch (where `gameStart()` will reclaim its place in the ring buffer, but the orphan is only cleaned up by a separate PZ restart + consumer mod initialization path today).
+- **Parameters:**
+  - `id` (number|nil) — *(1.8.0)* session id from `gameStart`/`gameStartArgs`. With an id (and 1.8 class files) the stop only happens if that id still owns the slot; returns `true`/`false`. Without an id: legacy stop of the current session **if it is a game** (1.8.0: a `gameStop()` no longer ends a video stream). On 1.7.x class files an id is ignored (legacy stop).
+- **Graceful stop (1.8.0):** the session ends immediately on the caller (status 0, buffer detached — this call never blocks). A background reaper then closes the child's **stdin** (EOF) → closes PZFB's read end of its **stdout** (a child blocked writing frames gets EPIPE) → on Linux/macOS sends **SIGTERM** (`Process.destroy()`; skipped on Windows, where it would be `TerminateProcess`) → waits up to **1.5 s** → force-kills. Children should treat stdin EOF and a failed frame write as "save and exit" — that is how emulators keep their saves. Before 1.8.0 the child was killed outright and the caller blocked up to 2 s.
+
+> **Auto-cleanup (1.7.0+, extended 1.8.0):** the same stop sequence runs from a JVM shutdown hook when PZ exits normally, so consumers don't need to call it in every exit path; 1.8.0 also kills stream ffmpeg helpers there and waits (bounded, ≤ 4.5 s) for the child. Caveat: the hook does not run on SIGKILL, power loss, or Windows Task Manager "End task" — such orphans survive until the next PZ launch.
 
 ### Multiplayer considerations
 
@@ -461,16 +563,20 @@ The Game Process API is **client-local**. Each player's PZ spawns its own child 
 
 ```lua
 -- Launch a game that outputs 256x240 RGBA frames to stdout
-PZFB.gameStart("/path/to/mygame", 256, 240)
+local session = PZFB.gameStartArgs("/path/to/mygame", 256, 240, {})  -- id on 1.8, nil on 1.7
 
--- Create framebuffer to display frames
+-- Create framebuffer to display frames (must match the frame size: 1.8 refuses mismatched uploads)
 local fb = PZFB.create(256, 240)
 local currentFrame = 0
 
 -- In render():
-if PZFB.gameStatus() >= 2 and fb and PZFB.isReady(fb) then
-    if PZFB.streamFrame(fb, currentFrame) then
-        currentFrame = currentFrame + 1
+if not PZFB.ownsSession(session) then
+    -- another PZFB mod started something; our session is over
+elseif PZFB.gameStatus() >= 2 and fb and PZFB.isReady(fb) then
+    -- show the newest frame the ring buffer has
+    local latest = PZFB.streamBufferStart() + PZFB.streamBufferCount() - 1
+    if latest ~= currentFrame and PZFB.streamFrame(fb, latest, session) then
+        currentFrame = latest
     end
     self:drawTextureScaled(PZFB.getTexture(fb), 0, 0, 512, 480, 1, 1, 1, 1)
 end
@@ -484,7 +590,7 @@ function panel:onPZFBKeyUp(key)
 end
 
 -- Cleanup:
-PZFB.gameStop()
+PZFB.gameStop(session)   -- scoped: cannot stop another mod's game
 PZFB.destroy(fb)
 ```
 
@@ -496,7 +602,7 @@ PZFB.destroy(fb)
 require "PZFB/PZFBInput"
 ```
 
-> **B42 compatibility:** PZFB 1.7.2+ supports both PZ 42.16.3 (and earlier B42 builds) and PZ 42.17+ (B42 build `22869276` and later). The April 22 PZ patch refactored the gamepad-button API — `isJoypadPressed` was renamed to `JoypadButton.isButtonDown`, and the per-controller `getJoypadAButton/BButton/XButton/YButton/LBumper/RBumper/BackButton/StartButton/LeftStickButton/RightStickButton` globals were removed in favour of `JoypadButton.fromIndex()`. PZFB 1.7.2 feature-detects at load time and dispatches to whichever API the running PZ exposes. Earlier PZFB releases (1.7.0 and 1.7.1) were single-version: 1.7.0 only worked pre-patch, 1.7.1 only worked post-patch.
+> **B42 compatibility:** PZFB 1.7.2+ supports both PZ 42.16.3 (and earlier B42 builds) and PZ 42.17+ (B42 build `22869276` and later), verified through 42.21 (1.8.0). The April 22 PZ patch refactored the gamepad-button API — `isJoypadPressed` was renamed to `JoypadButton.isButtonDown`, and the per-controller `getJoypadAButton/BButton/XButton/YButton/LBumper/RBumper/BackButton/StartButton/LeftStickButton/RightStickButton` globals were removed in favour of `JoypadButton.fromIndex()`. PZFB 1.7.2 feature-detects at load time and dispatches to whichever API the running PZ exposes. Earlier PZFB releases (1.7.0 and 1.7.1) were single-version: 1.7.0 only worked pre-patch, 1.7.1 only worked post-patch.
 
 ### `PZFBInputPanel`
 
@@ -529,11 +635,16 @@ panel:addToUIManager()
 
 ### Capture Control
 
-- `panel:grabInput()` — Start capturing input. Auto-detects connected controllers, suppresses PZ's gamepad and keyboard binding processing.
+- `panel:grabInput()` — Start capturing input. Auto-detects connected controllers, suppresses PZ's gamepad and keyboard binding processing. (1.8.0: also re-registers the panel's safety listeners if a previous `close()`/`cleanup()` removed them.)
 - `panel:releaseInput()` — Stop capturing, restore all state (bindings, gamepad, joypad bind).
 - `panel:isCapturing()` — Returns `boolean`.
 - `panel:setMode(mode)` — Change capture mode at runtime.
 - `panel:getMode()` — Returns current mode.
+- `panel:cleanup()` — *(1.8.0)* Public, idempotent teardown. Releases capture (restores game bindings, PZ controller polling, joypad focus and the cursor), destroys the invisible key proxy, and removes every event listener the panel registered (`OnPlayerDeath`, `OnMainMenuEnter`, `OnGamepadConnect`, `OnGamepadDisconnect`). **Call it when the panel is a child of a window that is being removed:** `removeFromUIManager()` on the parent does not notify children, so without it the listeners and the key proxy keep the panel alive and capturing. `close()` and `removeFromUIManager()` on the panel itself still clean up as before; calling `cleanup()` afterwards (or twice) is harmless. Window teardown idiom that also works on 1.7.x:
+  ```lua
+  if self.panel.cleanup then self.panel:cleanup() else self.panel:releaseInput() end
+  self:removeFromUIManager()
+  ```
 
 ### Keyboard Callbacks
 
@@ -562,6 +673,8 @@ function panel:onPZFBGamepadTrigger(slot, side, pressed) end -- "left"/"right"
 function panel:onPZFBCaptureToggle(active) end   -- toggle key state changed
 function panel:onPZFBSlotAssigned(slot, controllerId) end  -- controller auto-assigned
 ```
+
+**`onPZFBGamepadAxis` firing rule** *(changed in 1.8.0)*: fires when the axis has moved more than 0.05 away from the **last value reported to this callback** (previously: from the previous poll, which let a stick drifting slowly back to center never fire and left consumers holding a stale deflection — the "D-pad stuck" bug in emulators). A return into the center band (|value| ≤ 0.05) is always reported once, with the raw value (not snapped to 0). `getGamepadAxis()` still returns the raw per-frame value.
 
 **PlayStation position remapping:** On PS controllers (DualSense, DualShock), face button
 constants are automatically swapped (A↔B, X↔Y) so they match physical position rather
@@ -603,13 +716,13 @@ panel:releaseAllCaptures()
 
 ### Action Mapping
 
-Map named actions to physical inputs. Multiple bindings per action supported.
+Map named actions to physical inputs. Multiple bindings per action supported — **one binding per `mapAction` call**. The binding table is read as an if/elseif chain (`key`, else `gamepad`, else `axis`, else `keyNeg`+`keyPos`), so `{ key = ..., gamepad = ... }` in a single call silently keeps only the key. Call it once per binding:
 
 ```lua
 -- Define
 panel:mapAction("jump", { key = Keyboard.KEY_SPACE })
 panel:mapAction("jump", { gamepad = Joypad.AButton })
-panel:mapAction("moveX", { axis = "leftX" })
+panel:mapAction("moveX", { axis = "leftX" })            -- optional slot = N (default 2)
 panel:mapAction("moveX", { keyNeg = Keyboard.KEY_A, keyPos = Keyboard.KEY_D })
 panel:unmapAction("jump")
 
@@ -656,7 +769,11 @@ Input capture is **automatically released** when:
 - Player dies
 - Game returns to main menu
 
-No manual cleanup needed. `_safeRelease()` is idempotent.
+`_safeRelease()` is idempotent. The one case that needs a manual call: a panel that is a **child** of a window you remove with `removeFromUIManager()` — PZ does not notify children, so call `panel:cleanup()` (1.8.0) from the window's `close()`. Note that B42's `ISCollapsableWindow:close()` only hides the window; override it if you want a real teardown.
+
+### Test window (`PZFBTest.lua`) *(1.8.0)*
+
+HOME (create a 64×64 test framebuffer in a resizable window) / END (destroy) are only active when Project Zomboid runs in **debug mode** (`-debug` launch option; vanilla `getDebug()`). `PZFB.TEST_DISABLED = true` (set by PZVP, which uses END) still turns them off in debug mode. Before 1.8.0 every PZFB user without PZVP had these keys live in game.
 
 ### Full Example — Emulator
 
@@ -682,13 +799,19 @@ function EmuScreen:createChildren()
         self.fb = PZFB.create(256, 240)
     end
     self:grabInput()
-    -- Map emulator controls
-    self:mapAction("up",    { key = Keyboard.KEY_W, gamepad = Joypad.DPadUp })
-    self:mapAction("down",  { key = Keyboard.KEY_S, gamepad = Joypad.DPadDown })
-    self:mapAction("left",  { key = Keyboard.KEY_A, gamepad = Joypad.DPadLeft })
-    self:mapAction("right", { key = Keyboard.KEY_D, gamepad = Joypad.DPadRight })
-    self:mapAction("a",     { key = Keyboard.KEY_SPACE, gamepad = Joypad.AButton })
-    self:mapAction("b",     { key = Keyboard.KEY_LSHIFT, gamepad = Joypad.BButton })
+    -- Map emulator controls: one binding per mapAction call
+    local map = {
+        up    = { Keyboard.KEY_W,      Joypad.DPadUp    },
+        down  = { Keyboard.KEY_S,      Joypad.DPadDown  },
+        left  = { Keyboard.KEY_A,      Joypad.DPadLeft  },
+        right = { Keyboard.KEY_D,      Joypad.DPadRight },
+        a     = { Keyboard.KEY_SPACE,  Joypad.AButton   },
+        b     = { Keyboard.KEY_LSHIFT, Joypad.BButton   },
+    }
+    for name, b in pairs(map) do
+        self:mapAction(name, { key = b[1] })
+        self:mapAction(name, { gamepad = b[2] })
+    end
 end
 
 function EmuScreen:render()
@@ -710,10 +833,12 @@ end
 
 function EmuScreen:close()
     if self.fb then PZFB.destroy(self.fb) end
-    PZFBInputPanel.close(self)
+    PZFBInputPanel.close(self)   -- releases capture + removes listeners (panel's own close)
     self:removeFromUIManager()
 end
 ```
+
+If `EmuScreen` were a *child* of an `ISCollapsableWindow` instead, the window's `close()` would call `self.emuScreen:cleanup()` before `self:removeFromUIManager()`.
 
 ### Full Example — Video Player (Selective)
 

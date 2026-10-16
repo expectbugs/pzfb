@@ -160,6 +160,18 @@ function PZFBInputPanel:createChildren()
     ISPanelJoypad.createChildren(self)
     self:setWantKeyEvents(true)
     self:setWantExtraMouseEvents(true)
+    self:_addEventListeners()
+
+    if self._autoGrab then
+        self:grabInput()
+    end
+end
+
+-- Register the safety / hot-plug event listeners. No-op when they are already
+-- registered, so createChildren() and a grabInput() after cleanup() can both
+-- call it without ever double-registering.
+function PZFBInputPanel:_addEventListeners()
+    if self._onPlayerDeathFn then return end
 
     -- Register safety event listeners
     self._onPlayerDeathFn = function(playerObj)
@@ -186,10 +198,6 @@ function PZFBInputPanel:createChildren()
     end
     Events.OnGamepadConnect.Add(self._onGamepadConnectFn)
     Events.OnGamepadDisconnect.Add(self._onGamepadDisconnectFn)
-
-    if self._autoGrab then
-        self:grabInput()
-    end
 end
 
 -- ============================================================================
@@ -198,6 +206,10 @@ end
 
 function PZFBInputPanel:grabInput()
     self._capturing = true
+    -- close()/removeFromUIManager()/cleanup() remove the safety listeners. If
+    -- the panel is shown and grabbed again afterwards, put them back so death /
+    -- main-menu / hot-plug handling keeps working (no-op when still registered).
+    self:_addEventListeners()
     if self._forceCursorVisible then
         self:setForceCursorVisible(true)
     end
@@ -506,6 +518,14 @@ function PZFBInputPanel:_seedControllerState(slot)
         rightX = getJoypadAimingAxisX(cid),
         rightY = getJoypadAimingAxisY(cid),
     }
+    -- The seeded value counts as "already reported" so the first poll after a
+    -- grab fires no phantom axis event (same as before 1.8.0).
+    slot.reportedAxes = {
+        leftX  = slot.axes.leftX,
+        leftY  = slot.axes.leftY,
+        rightX = slot.axes.rightX,
+        rightY = slot.axes.rightY,
+    }
 
     -- Seed triggers
     slot.triggers = {
@@ -639,6 +659,23 @@ function PZFBInputPanel:removeFromUIManager()
     self:_safeRelease()
     self:_removeEventListeners()
     ISPanelJoypad.removeFromUIManager(self)
+end
+
+--- Public teardown (1.8.0, contract C3). Idempotent.
+--- Releases capture (restores game bindings, controller polling, joypad focus
+--- and the cursor), destroys the invisible key proxy, and removes every event
+--- listener this panel registered (OnPlayerDeath, OnMainMenuEnter,
+--- OnGamepadConnect, OnGamepadDisconnect).
+---
+--- Call it when this panel is a CHILD of a window that is being removed:
+--- ISUIElement:removeFromUIManager() on the parent does not notify children,
+--- so without cleanup() the listeners (and the key proxy) keep the panel alive
+--- and capturing. close() and removeFromUIManager() on the panel itself still
+--- clean up as before; calling cleanup() afterwards (or twice) is harmless.
+--- Window teardown code: `if panel.cleanup then panel:cleanup() else panel:releaseInput() end`
+function PZFBInputPanel:cleanup()
+    self:_safeRelease()
+    self:_removeEventListeners()
 end
 
 function PZFBInputPanel:setVisible(visible)
@@ -1026,6 +1063,16 @@ end
 
 function PZFBInputPanel:prerender()
     ISPanelJoypad.prerender(self)
+    -- Mark this panel as "changed" every frame. PZ_Optimization (Workshop
+    -- 3805285544) replaces UIManager with a retained-mode cache that reuses a
+    -- window's last drawing until its Lua table is written to (it counts
+    -- writes via a patched KahluaTableImpl.pzoptWrites and compares in
+    -- pzopt.UiRetained) — on by default for mod windows too ("a mod's display
+    -- can lag by up to a second", its own option text). A framebuffer panel
+    -- draws the same texture handle every frame while the pixels change, so
+    -- without this write the video/emulator picture only refreshed on mouse
+    -- or key activity. One table write per frame; harmless everywhere else.
+    self._pzfbFrame = (self._pzfbFrame or 0) + 1
     if self._capturing then
         -- Detect key releases for eaten keys. eatKeyPress suppresses PZ's release
         -- handling (preventing bleedthrough to Events.OnKeyPressed), but also
@@ -1121,11 +1168,28 @@ function PZFBInputPanel:_pollSingleGamepad(slotNum, slot, cid)
         rightY = getJoypadAimingAxisY(cid),
     }
 
-    -- Fire axis callbacks when value changes significantly
+    -- Fire axis callbacks when the value has moved > 0.05 away from the last
+    -- value we REPORTED to the consumer (1.8.0). Before, the comparison was
+    -- against the previous poll: a stick drifting slowly back to center never
+    -- moved 0.05 between two consecutive frames, so no callback fired and the
+    -- consumer kept a stale deflection (PZEMU's stick->D-pad emulation stayed
+    -- "pressed"). A return to the center band (|v| <= 0.05) is additionally
+    -- always reported once, so the final value a consumer holds is (near) zero.
     if self.onPZFBGamepadAxis then
+        local reported = slot.reportedAxes
+        if not reported then
+            reported = {}
+            slot.reportedAxes = reported
+        end
         for name, value in pairs(slot.axes) do
-            local prev = prevAxes[name] or 0
-            if math.abs(value - prev) > 0.05 then
+            local last = reported[name]
+            if last == nil then last = prevAxes[name] or 0 end
+            local fire = math.abs(value - last) > 0.05
+            if not fire and math.abs(value) <= 0.05 and math.abs(last) > 0.05 then
+                fire = true
+            end
+            if fire then
+                reported[name] = value
                 self:onPZFBGamepadAxis(slotNum, name, value)
             end
         end
