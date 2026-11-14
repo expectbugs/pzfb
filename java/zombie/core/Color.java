@@ -615,7 +615,7 @@ implements Serializable {
     // before returning, so the free is safe. This replaces ByteBuffer.allocateDirect, whose
     // native memory was only reclaimed by the GC and caused OutOfMemoryError in long sessions.
 
-    private static final String PZFB_VERSION = "1.8.0";
+    private static final String PZFB_VERSION = "1.9.0";
     private static final int PZFB_API_LEVEL = 2;
 
     // Per-framebuffer state. Value = number of uploads queued to the render thread that have
@@ -638,6 +638,17 @@ implements Serializable {
     /** API level of the deployed class files. 2 = 1.8.0 session API. Absent in <= 1.7.x (Lua treats absence as 1). */
     public static int fbApiLevel() {
         return PZFB_API_LEVEL;
+    }
+
+    /**
+     * 1.9.0: how these class files were loaded. PZFB's loader (pzfb.Boot, started by the game
+     * launcher since 1.9.0) sets the "pzfb.boot" system property to its one-line report, e.g.
+     * "1.9.0 ok moddir 10 classes". "" means the classes came from loose zombie/core/Color*.class
+     * files (the pre-1.9 install, which stops a signed PZ 42.22+ game from starting).
+     */
+    public static String fbBootInfo() {
+        String s = System.getProperty("pzfb.boot");
+        return s == null ? "" : s;
     }
 
     public static zombie.core.textures.Texture fbCreate(int width, int height) {

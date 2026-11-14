@@ -1,29 +1,29 @@
 #!/bin/bash
 # PZFB — Video Framebuffer: Linux installer (GitHub / source checkouts)
-# Copies class_files/Color*.class into <PZ install>/zombie/core/ so Project
-# Zomboid loads the patched zombie.core.Color instead of the one inside
-# projectzomboid.jar ("." precedes the jar on PZ's classpath).
+# Copies class_files/pzfb-boot.jar to <PZ install>/pzfb/pzfb-setup.jar and runs
+# its setup with Project Zomboid's own Java (jre64/bin/java). The setup points
+# PZ's launcher (ProjectZomboid64.json) at PZFB's loader, tests it against the
+# real game jar first, and changes nothing if the test fails. It also removes
+# the loose zombie/core/Color*.class files of PZFB 1.8 and older, which stop
+# PZ 42.22+ from starting. See docs/TECHNICAL.md ("Distribution").
 # Steam Workshop subscribers do not need this file: the mod writes its own
-# pzfb_install.sh at runtime (see docs/TECHNICAL.md, "Distribution").
+# pzfb_install.sh at runtime.
 #
 # Usage:  ./install.sh [/path/to/ProjectZomboid/projectzomboid]
 #   The optional path is the folder that contains projectzomboid.jar (on Linux
 #   that is the inner "projectzomboid" folder). It is checked FIRST and wins
 #   over auto-detection, so it also works when auto-detection fails.
 #
-# Shell notes (see docs/TECHNICAL.md): Java inner-class filenames contain '$'
-# — never put them in double quotes with the '$' unescaped ("Color$1.class"
-# becomes "Color.class"); globs and single quotes are safe. Under set -e a
-# `var=$(grep ...)` that matches nothing aborts the script, so the
-# libraryfolders.vdf scan uses sed.
+# Shell note: under set -e a `var=$(grep ...)` that matches nothing aborts the
+# script, so the libraryfolders.vdf scan uses sed.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CLASS_DIR="$SCRIPT_DIR/class_files"
+JAR="$SCRIPT_DIR/class_files/pzfb-boot.jar"
 
-if [ ! -f "$CLASS_DIR/Color.class" ]; then
-    echo "ERROR: $CLASS_DIR/Color.class not found."
-    echo "Run this script from the PZFB repository folder (it needs class_files/)."
+if [ ! -f "$JAR" ]; then
+    echo "ERROR: $JAR not found."
+    echo "Run this script from the PZFB repository folder (it needs class_files/pzfb-boot.jar)."
     exit 1
 fi
 
@@ -72,27 +72,21 @@ if [ -z "$PZ_DIR" ]; then
 fi
 
 echo "PZ install: $PZ_DIR"
-mkdir -p "$PZ_DIR/zombie/core"
-
-# Remove previously installed PZFB class files first so no stale inner class
-# from an older release lingers next to the new set.
-OLD=0
-for f in "$PZ_DIR/zombie/core"/Color*.class; do
-    [ -e "$f" ] || continue
-    rm -f "$f"
-    OLD=$((OLD + 1))
-done
-if [ "$OLD" -gt 0 ]; then
-    echo "Removed $OLD previously installed PZFB class file(s)."
+JAVA_BIN="$PZ_DIR/jre64/bin/java"
+if [ ! -x "$JAVA_BIN" ]; then
+    echo "ERROR: Project Zomboid's own Java was not found: $JAVA_BIN"
+    echo "In Steam: right-click Project Zomboid - Properties - Installed Files - Verify integrity of game files. Then run this again."
+    exit 1
 fi
 
-COUNT=0
-for f in "$CLASS_DIR"/Color*.class; do
-    cp "$f" "$PZ_DIR/zombie/core/"
-    echo "  installed $(basename "$f")"
-    COUNT=$((COUNT + 1))
-done
-
+mkdir -p "$PZ_DIR/pzfb"
+cp "$JAR" "$PZ_DIR/pzfb/pzfb-setup.jar"
+cd "$PZ_DIR"
+if ! "$JAVA_BIN" -cp pzfb/pzfb-setup.jar pzfb.Setup install; then
+    echo ""
+    echo "PZFB was NOT installed - see the messages above."
+    exit 1
+fi
 echo ""
-echo "SUCCESS: $COUNT class files installed to $PZ_DIR/zombie/core/"
+echo "SUCCESS: PZFB is installed."
 echo "Restart Project Zomboid to activate Video Framebuffer."

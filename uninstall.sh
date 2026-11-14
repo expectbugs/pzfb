@@ -1,15 +1,18 @@
 #!/bin/bash
 # PZFB — Video Framebuffer: Linux uninstaller
-# Removes exactly the PZFB class files (<PZ install>/zombie/core/Color*.class)
-# so Project Zomboid goes back to the Color class inside projectzomboid.jar.
-# Steam's "Verify integrity of game files" does NOT remove these files — it
-# only checks files that belong to the game; it ignores extra ones.
+# Runs `pzfb.Setup uninstall` with Project Zomboid's own Java: it puts the
+# launcher file (ProjectZomboid64.json) back the way it was, deletes PZFB's
+# loader folder (<PZ install>/pzfb) and any loose zombie/core/Color*.class files
+# from PZFB 1.8 and older.
+# Steam's "Verify integrity of game files" also restores the launcher file;
+# after that, deleting the <PZ install>/pzfb folder removes the rest.
 #
 # Usage:  ./uninstall.sh [/path/to/ProjectZomboid/projectzomboid]
 #   The optional path is the folder that contains projectzomboid.jar. It is
 #   checked FIRST and wins over auto-detection.
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PZ_DIR=""
 
 # 1) Explicit path argument wins and is checked first
@@ -54,26 +57,31 @@ if [ -z "$PZ_DIR" ]; then
 fi
 
 echo "PZ install: $PZ_DIR"
+JAVA_BIN="$PZ_DIR/jre64/bin/java"
+JAR="$SCRIPT_DIR/class_files/pzfb-boot.jar"
+# Prefer the repository's jar (outside the game folder, so pzfb/ can be deleted
+# completely); fall back to the setup jar the installer left in the game folder.
+[ -f "$JAR" ] || JAR="$PZ_DIR/pzfb/pzfb-setup.jar"
 
-COUNT=0
-for f in "$PZ_DIR/zombie/core"/Color*.class; do
-    [ -e "$f" ] || continue
-    rm -f "$f"
-    echo "  removed $f"
-    COUNT=$((COUNT + 1))
-done
-
-if [ "$COUNT" -eq 0 ]; then
-    echo "No PZFB class files found in $PZ_DIR/zombie/core/ — nothing to remove."
+if [ -x "$JAVA_BIN" ] && [ -f "$JAR" ]; then
+    cd "$PZ_DIR"
+    if ! "$JAVA_BIN" -cp "$JAR" pzfb.Setup uninstall; then
+        echo ""
+        echo "Uninstall reported a problem (see above). Steam's 'Verify integrity of game files'"
+        echo "restores Project Zomboid's launcher files; then delete the folder $PZ_DIR/pzfb"
+        exit 1
+    fi
 else
-    echo ""
-    echo "SUCCESS: removed $COUNT PZFB class file(s) from $PZ_DIR/zombie/core/"
+    # No Java or no PZFB jar: only the loose class files of PZFB 1.8 and older can be removed here.
+    COUNT=0
+    for f in "$PZ_DIR/zombie/core"/Color*.class; do
+        [ -e "$f" ] || continue
+        rm -f "$f"
+        COUNT=$((COUNT + 1))
+    done
+    rmdir "$PZ_DIR/zombie/core" 2>/dev/null || true
+    rmdir "$PZ_DIR/zombie" 2>/dev/null || true
+    echo "Removed $COUNT loose PZFB class file(s)."
+    echo "If PZFB 1.9 or newer was installed: Steam -> Project Zomboid -> Properties -> Installed Files ->"
+    echo "'Verify integrity of game files' restores the launcher file; then delete the folder $PZ_DIR/pzfb"
 fi
-
-# Remove the folders PZFB created if they are empty now (rmdir refuses otherwise;
-# other class-replacing mods keep their own files in zombie/).
-rmdir "$PZ_DIR/zombie/core" 2>/dev/null || true
-rmdir "$PZ_DIR/zombie" 2>/dev/null || true
-
-echo "Restart Project Zomboid; it will use its built-in Color class again."
-echo "Note: Steam's 'Verify integrity of game files' does NOT remove these files — only this script (or deleting them by hand) does."

@@ -13,23 +13,24 @@ PZFB on its own shows nothing in game. Install it because a mod needs it: [Zombo
 ### From Steam Workshop
 
 1. Subscribe to **Video Framebuffer** (and to the mod that needs it).
-2. Main menu → **MODS** → enable "Video Framebuffer". A red **"Setup Required"** panel appears right there on the main menu (1.8.0; it also appears when a game starts). If you continue an existing save, enable PZFB in **that save's** mod list too (Load Game → MORE... → Choose Mods...) — B42 saves carry their own list, and PZFB's code only runs if it is in the list that loads.
+2. Main menu → **MODS** → enable "Video Framebuffer". A red **"Setup Required"** panel appears right there on the main menu (it also appears when a game starts). If you continue an existing save, enable PZFB in **that save's** mod list too (Load Game → MORE... → Choose Mods...) — B42 saves carry their own list, and PZFB's code only runs if it is in the list that loads.
 3. Run the install script the panel points you to (one-time setup):
    - **PZ 42.20+:** the script is generated inside the mod's `common/` folder — click **Copy Path**, then paste the path into Explorer's address bar and press Enter (Windows) or run `bash "<path>"` in a terminal (Linux). A `pzfb_install.txt` fallback copy is also written to `Zomboid/Lua/` (Linux: `bash` it as-is; Windows: rename to `.bat` first).
    - **Older PZ builds:** the script lands in `Zomboid/Lua/` as `pzfb_install.bat` / `pzfb_install.sh`.
-4. Restart Project Zomboid. No panel = installed; `Zomboid/console.txt` says `[PZFB] Video Framebuffer v1.8.0 loaded (class files v1.8.0 active).`
+4. Restart Project Zomboid. No panel = installed; `Zomboid/console.txt` says `[PZFB] Video Framebuffer v1.9.0 loaded (class files v1.9.0 active; loader: 1.9.0 ok moddir 10 classes).`
 
-The install script copies **10** small Java class files (`Color.class` + `Color$1`–`Color$9`) to your PZ install directory. This is required because PZ's mod system doesn't load Java classes from mod folders. (Why the extra hop: Steam Workshop blocks uploading `.class`/`.bat`/`.sh` files, and PZ 42.20's Lua sandbox only writes allowlisted file extensions — see `docs/TECHNICAL.md`.) You repeat it only when a PZFB update changes the class files — then an orange **"Update Required"** panel tells you.
+The install script copies PZFB's small loader (`pzfb/pzfb-boot-<version>.jar`) into your PZ install folder and points PZ's launcher at it, using Project Zomboid's own Java. Before changing anything it tests the loader against your game; if the test fails it changes nothing. The loader loads PZFB's Java classes from the mod folder and then starts the game normally. This is needed because PZ's mod system doesn't load Java classes from mod folders, and since PZ 42.22 the old way (loose `.class` files in the game folder) stops the game from starting. **PZFB updates need no reinstall.** You run the script again only when the panel asks, usually after a PZ update or Steam's "Verify integrity of game files" reset PZ's launcher settings. Details: `docs/TECHNICAL.md`.
 
 Notes:
-- **PZ_Optimization users** ("PZ_Optimization - FPS Boost & Performance Fix"): its warm-start cache picks up new class files one launch late. After installing PZFB, start PZ **twice** without reinstalling in between (or turn off "Warm-start cache (Java AOT)" in its options).
-- **"Literally Playable Video Game Consoles" users:** that mod installs PZFB's class files itself from its own main-menu prompt. No PZFB panel afterwards means PZFB is already installed. Issues with its device menus or screens belong on its Workshop page.
+- **Upgrading from PZFB 1.8 or older on PZ 42.22+:** if PZ doesn't start, delete `<PZ install>/zombie/core/Color*.class` first. Then follow the panel. See [docs/INSTALL.md](docs/INSTALL.md#0-coming-from-pzfb-18-or-older--project-zomboid-wont-start-since-the-4222-update).
+- PZ's version line shows `classpath=1` while PZFB is installed. That is Project Zomboid's own integrity report listing PZFB's loader jar.
 
 ### From GitHub
 
 ```bash
 git clone https://github.com/expectbugs/pzfb.git
 cd pzfb
+./build.sh                      # (optional) rebuild class_files/pzfb-boot.jar from source
 bash install.sh                 # auto-detects PZ; or: bash install.sh /path/to/ProjectZomboid/projectzomboid
 # Windows: install.bat  (or: install.bat "C:\path\to\steamapps\common\ProjectZomboid")
 # Symlink (or copy) the mod into PZ's mod directory:
@@ -38,7 +39,7 @@ ln -s "$(pwd)/mod/PZFB" ~/Zomboid/mods/PZFB
 
 ### Uninstall
 
-Disabling/unsubscribing removes the Lua part only. The class files stay until you remove them — **Steam's "Verify integrity of game files" does not remove them** (they are not part of the game's manifest). Run `bash uninstall.sh` / `uninstall.bat` from the repo, or delete `<PZ install>/zombie/core/Color*.class` by hand and the empty `zombie/core` folders. Details in [docs/INSTALL.md](docs/INSTALL.md#8-uninstall).
+Disabling/unsubscribing removes the Lua part only. To remove the loader: Steam → Verify integrity of game files (restores PZ's launcher files), **then** delete `<PZ install>/pzfb`. Or run `bash uninstall.sh` / `uninstall.bat` from the repo (or `jre64/bin/java -cp pzfb/pzfb-setup.jar pzfb.Setup uninstall` in the PZ folder), which reverts the launcher files exactly. Old 1.8 class files (`<PZ install>/zombie/core/Color*.class`) are not touched by Steam's Verify; delete them by hand. Details in [docs/INSTALL.md](docs/INSTALL.md#9-uninstall).
 
 ## For Mod Authors
 
@@ -243,31 +244,34 @@ See [docs/TECHNICAL.md](docs/TECHNICAL.md) for the complete technical deep-dive.
 Requires Java 25 JDK (PZ B42 uses class file version 69.0).
 
 ```bash
-./build.sh            # Compile only → build/ and class_files/ (10 files)
-./build.sh --deploy   # Compile + deploy to the local PZ install
+./build.sh            # Color (Java 25) + loader (--release 17) → class_files/, pzfb-boot.jar, mod .dat files
+./build.sh --deploy   # + install into the local PZ through pzfb.Setup
 ```
 
-For a Workshop release also copy `class_files/Color*.class` to `mod/PZFB/42/media/pzfb/Color*.dat` (byte-identical; delete stale `.dat`), update `datFiles` in `PZFBInit.lua`, and bump `PZFB_VERSION` (Color.java) together with `modversion` (mod.info) — the Lua compares major.minor.
+`build.sh` also syncs `mod/PZFB/42/media/pzfb/` (`Color*.dat` + `pzfb-boot.dat`) and refuses to build unless `PZFB_VERSION` (Color.java) equals `modversion` (mod.info). The Lua compares major.minor.
 
 ## FAQ
 
 **Q: I installed PZFB and nothing happens in game.**
-A: Correct — PZFB is a library and has no window of its own. Install the mod you actually want (PZVP, PZEMU, PZDOOM, …). The only visible PZFB UI is the setup panel when the class files are missing.
+A: Correct — PZFB is a library and has no window of its own. Install the mod you actually want (PZVP, PZEMU, PZDOOM, …). The only visible PZFB UI is the setup panel when PZFB is not set up.
 
 **Q: The "Setup Required" panel never appeared.**
-A: Since 1.8.0 it appears on the main menu as soon as PZFB is enabled there. If you still see nothing: (1) you continued a save whose own mod list doesn't include PZFB — fix it via Load Game → MORE... → Choose Mods...; (2) on a server, the server's mod list decides; (3) another mod already installed the class files (e.g. "Literally Playable Video Game Consoles") — then no panel is success. `Zomboid/console.txt` has `[PZFB]` lines explaining exactly what was found. Full guide: [docs/INSTALL.md](docs/INSTALL.md).
+A: Since 1.8.0 it appears on the main menu as soon as PZFB is enabled there. If you still see nothing: (1) you continued a save whose own mod list doesn't include PZFB — fix it via Load Game → MORE... → Choose Mods...; (2) on a server, the server's mod list decides; (3) PZFB is already set up — then no panel is success. `Zomboid/console.txt` has `[PZFB]` lines explaining exactly what was found. Full guide: [docs/INSTALL.md](docs/INSTALL.md).
 
-**Q: `console.txt` says the class files are NOT installed although I ran the script.**
-A: Read the `[PZFB]` block — it names the script path, the fallback and every reason a file could not be written. PZ_Optimization users: start the game a second time without reinstalling (its warm-start cache picks up new class files one launch late). If the console mentions `members PZFB does not know`, another class-replacing mod has its own `Color.class` in the PZ folder — two mods can't replace the same class.
+**Q: Project Zomboid won't start since the 42.22 update.**
+A: PZ 42.22 signs its game jar, and the loose class files of PZFB 1.8 and older now stop it during startup, even with the mod disabled. Delete `<PZ install>/zombie/core/Color*.class`, start PZ, and run the PZFB 1.9 installer from the panel. [docs/INSTALL.md §0](docs/INSTALL.md#0-coming-from-pzfb-18-or-older--project-zomboid-wont-start-since-the-4222-update).
 
-**Q: After a PZ or PZFB update, PZFB stopped working / an orange "Update Required" panel appeared**
-A: The class files on disk are older than the mod. Re-run the install script the panel points to and restart. (A PZ update alone has not broken the class files so far — 42.20 and 42.21 verified — but a PZFB update that rebuilds them always needs this one step.)
+**Q: `console.txt` says PZFB is NOT active although I ran the script.**
+A: Read the `[PZFB]` block: it says whether PZFB's loader ran and what it reported, and names the script path and fallback. Did the installer end with `SUCCESS`? If it printed `PZFB was NOT installed`, nothing was changed; the `ERROR:` line says why. If the console mentions `members PZFB does not know`, another class-replacing mod provides its own `Color` class, and two mods can't replace the same class.
+
+**Q: After a PZ update the setup panel came back**
+A: PZ updates (and Steam's "Verify integrity of game files") can restore PZ's original launcher files. The game then simply starts without PZFB, and the panel says "launcher settings were reset". Run the install script again and restart. PZFB updates themselves need no reinstall since 1.9.0.
 
 **Q: The panel says a script was generated, but there's no .bat/.sh in Zomboid/Lua**
 A: You're on PZ 42.20+ — its Lua sandbox refuses to write `.bat`/`.sh` files there. PZFB 1.7.3+ writes the script into the mod's `common/` folder instead (full path shown on the panel, with a Copy Path button) plus a `pzfb_install.txt` fallback in `Zomboid/Lua/`. On PZFB ≤ 1.7.2 no script is generated at all on 42.20 — update PZFB.
 
 **Q: How do I uninstall?**
-A: Disable/unsubscribe, then remove `<PZ install>/zombie/core/Color*.class` (uninstall scripts in the repo do it). Steam's "Verify integrity of game files" does **not** remove them.
+A: Disable/unsubscribe, then Steam → Verify integrity of game files and delete `<PZ install>/pzfb` — or run the uninstaller (see Uninstall above).
 
 **Q: Windows PZ under Proton on Linux: "CreateProcess error=193"**
 A: Fixed in 1.8.0's class files (PZFB wrongly used the Linux host linker there). Running the native Linux build of PZ is still the better choice.
@@ -282,7 +286,7 @@ A: Yes. Each `PZFB.create()` call returns an independent framebuffer. Create as 
 A: Raw RGBA bytes, 4 bytes per pixel (R, G, B, A), no header, no compression. File size must be exactly `width * height * 4` bytes.
 
 **Q: Does this work in multiplayer?**
-A: The framebuffer is client-side only. Each client needs the class files installed. The Lua mod can be required like any other mod.
+A: The framebuffer is client-side only. Each client needs PZFB set up (the installer). The Lua mod can be required like any other mod. Hosting from the in-game Host button is unaffected: PZ starts its server process directly, without PZFB's loader.
 
 ## License
 

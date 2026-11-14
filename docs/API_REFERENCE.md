@@ -8,7 +8,7 @@ require "PZFB/PZFBApi"
 
 All functions are on the global `PZFB` table. All functions are safe to call even if class files aren't deployed — they return nil/false gracefully.
 
-**Versions.** The Lua API (this file) ships with the mod; the Java side ships as class files the user installs once. They can differ: a user on PZFB 1.8.0 Lua may still have 1.7.0 class files until they re-run the installer. Everything marked *(1.8.0 class files)* below is feature-detected through `PZFB.hasSessions()` and degrades to the 1.7 behaviour otherwise. `PZFB.AVAILABLE` and `PZFB.VERSION` are set when `PZFBInit.lua` loads (1.8.0; previously only at `OnGameStart`), so they are safe to read from file-level code and main-menu handlers.
+**Versions.** The Lua API (this file) ships with the mod. The Java side (the class files) is loaded by PZFB's loader, which the user installs once. Since 1.9.0 the loader reads the class files from the mod folder, so both normally come from the same PZFB version. `Color.fbBootInfo()` (1.9.0) returns the loader's report, e.g. `"1.9.0 ok moddir 10 classes"`. Older class files can still turn up in two cases: the loader fell back to the copy inside an older loader jar, or the classes were installed the pre-1.9 way. They can differ: a user on PZFB 1.8.0 Lua may still have 1.7.0 class files until they re-run the installer. Everything marked *(1.8.0 class files)* below is feature-detected through `PZFB.hasSessions()` and degrades to the 1.7 behaviour otherwise. `PZFB.AVAILABLE` and `PZFB.VERSION` are set when `PZFBInit.lua` loads (1.8.0; previously only at `OnGameStart`), so they are safe to read from file-level code and main-menu handlers.
 
 ---
 

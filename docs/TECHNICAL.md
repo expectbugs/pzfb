@@ -55,11 +55,13 @@ We replace `zombie.core.Color` (a whitelisted Java class exposed to Kahlua) with
 
 ### The Class Replacement Mechanism
 
-PZ's Java classpath is `"."` (the install directory) and `projectzomboid.jar`. A `.class` file placed at `<PZ install>/zombie/core/Color.class` takes priority over the version inside `projectzomboid.jar` because `"."` comes first in the classpath.
+The patched `Color` is compiled from a decompiled version of the original (via the CFR decompiler) with PZFB's static methods appended. ALL original Color methods are preserved exactly, so the game functions normally. Kahlua's whitelist exposes `zombie.core.Color`, so its new public statics are callable from Lua.
 
-The patched `Color.class` is compiled from a decompiled version of the original (via CFR decompiler) with our static methods appended. ALL original Color methods are preserved exactly — the game functions normally.
+**How the patched class gets in:**
+- **1.0–1.8:** a loose `<PZ install>/zombie/core/Color.class` won over the copy inside `projectzomboid.jar` because `"."` comes first on the classpath. **Since PZ 42.22 that aborts the game**: the jar is signed, and an unsigned class in a signed package is a `SecurityException`.
+- **1.9.0+:** PZFB's loader (`pzfb.Boot`, started by the launcher as `mainClass`) defines the classes next to the game jar's own `zombie.core.Core` with `Lookup.defineClass`, before any game code runs. See "The loader (1.9.0)" below.
 
-Anonymous inner classes (Runnables and threads) compile to `Color$1.class` … `Color$N.class`. ALL of them must be deployed alongside `Color.class`. The count changes whenever an anonymous class is added or removed; **1.8.0 ships 10 files**: `Color.class` + `Color$1`–`Color$9` (`$1` upload Runnable, `$2` destroy Runnable, `$3` convert thread, `$4` stop reaper, `$5` stream probe, `$6` audio extractor, `$7` video writer, `$8` shutdown hook, `$9` game reader). 1.7 had 12 (`Color$10`, `Color$6$1` no longer exist). `PZFBInit.lua`'s `datFiles` table must list exactly the shipped names — the generated Linux script runs under `set -e` and aborts on a missing `.dat`.
+Anonymous inner classes (Runnables and threads) compile to `Color$1.class` … `Color$N.class`, and ALL of them must be shipped with `Color.class`. The count changes whenever an anonymous class is added or removed. **1.8.0 and 1.9.0 ship 10 files**: `Color.class` + `Color$1`–`Color$9` (`$1` upload Runnable, `$2` destroy Runnable, `$3` convert thread, `$4` stop reaper, `$5` stream probe, `$6` audio extractor, `$7` video writer, `$8` shutdown hook, `$9` game reader). The loader picks up every `Color*.dat` it finds, and `build.sh` regenerates the `.dat` set and the jar's `index.txt`, so no list has to be maintained by hand any more. Inner classes reach Color's private members as Java 11+ nestmates (`NestHost`/`NestMembers`); the loader's self-test verifies that relationship.
 
 ## Memory model (1.8.0)
 
@@ -103,12 +105,13 @@ Windows PZ running under Proton on Linux got `Cannot run program "/run/host/lib6
 
 ## API Reference
 
-### Low-level Java API (Color.fb* methods, class files 1.8.0):
+### Low-level Java API (Color.fb* methods, class files 1.9.0):
 
 ```lua
-Color.fbPing()                              -- "PZFB 1.8.0"  (deployment + version check)
-Color.fbVersion()                           -- "1.8.0"
+Color.fbPing()                              -- "PZFB 1.9.0"  (deployment + version check)
+Color.fbVersion()                           -- "1.9.0"
 Color.fbApiLevel()                          -- 2 (absent in <= 1.7.x → Lua treats as level 1)
+Color.fbBootInfo()                          -- 1.9.0: loader report, e.g. "1.9.0 ok moddir 10 classes"; "" = loose class files (pre-1.9 install)
 Color.fbCreate(width, height)               -- Texture (NEAREST filtering)
 Color.fbCreateLinear(width, height)         -- Texture (LINEAR filtering)
 Color.fbIsReady(tex)                        -- boolean (per-texture)
@@ -236,30 +239,16 @@ PZ is compiled with Java 25 (class file version 69.0). Java 21 javac (class vers
 ## Build Process
 
 ```bash
-PZ="/home/user/.local/share/Steam/steamapps/common/ProjectZomboid/projectzomboid"
-JAVAC="/usr/lib64/openjdk-25/bin/javac"
-JAVA="/usr/lib64/openjdk-25/bin/java"
-
-# 1. Decompile Color
-$JAVA -jar cfr.jar --outputdir /tmp/pzfb_build "$PZ/projectzomboid.jar" zombie.core.Color
-
-# 2. Patch Color.java (append framebuffer methods before final closing brace)
-
-# 3. Compile
-$JAVAC -cp "$PZ/projectzomboid.jar" /tmp/pzfb_build/zombie/core/Color.java -d /tmp/pzfb_out
-
-# 4. Deploy ALL class files (1.8.0: Color.class + Color$1 … Color$9 = 10 files)
-mkdir -p "$PZ/zombie/core"
-rm -f "$PZ/zombie/core/"Color*.class          # drop stale inner classes from older builds
-cp /tmp/pzfb_out/zombie/core/Color*.class "$PZ/zombie/core/"
-
-# 5. For the Workshop: copy the same files to mod/PZFB/42/media/pzfb/Color*.dat
-#    (byte-identical, delete stale .dat), update `datFiles` in PZFBInit.lua, bump
-#    PZFB_VERSION in Color.java and modversion in mod.info together (major.minor
-#    must match — the Lua tolerates patch-level skew only).
+./build.sh            # everything below
+./build.sh --deploy   # + install into the local PZ through pzfb.Setup (like a player)
 ```
 
-In the repo, `./build.sh` does steps 1–3 into `build/` + `class_files/` (and `--deploy` does step 4 against the local install); step 5 is still manual.
+What `build.sh` does:
+1. Checks that `mod.info` `modversion` == `Color.java` `PZFB_VERSION` (the Lua compares major.minor).
+2. Compiles `java/zombie/core/Color.java` with Java 25 against `projectzomboid.jar` → `class_files/Color*.class`. The vanilla part (lines 1–606) comes from a CFR decompile: re-diff it against a fresh `java -jar cfr.jar --outputdir build projectzomboid.jar zombie.core.Color` after every PZ update.
+3. Compiles `java/pzfb/*.java` (Boot, Setup, Json) with `--release 17 -Xlint:all -Werror`. They have no PZ dependency.
+4. Packages `class_files/pzfb-boot.jar`: the loader classes + `pzfb/classes/Color*.dat` + `index.txt`, `Main-Class: pzfb.Setup`, `Implementation-Version: <version>`, sorted entries, fixed timestamp.
+5. Syncs `mod/PZFB/42/media/pzfb/`: `Color*.dat` (byte-identical to `class_files/*.class`; stale ones deleted) and `pzfb-boot.dat` (= the jar).
 
 ## Key Java Classes and Methods (Verified)
 
@@ -305,10 +294,9 @@ In the repo, `./build.sh` does steps 1–3 into `build/` + `class_files/` (and `
 - Methods of whitelisted classes that return non-whitelisted types: the returned Java object can be passed around in Lua but its methods cannot be called
 
 ### PZ Classpath
-- Defined in `ProjectZomboid64.json`: `[".", "projectzomboid.jar"]`
-- `"."` = PZ install directory. Class files here override jar contents.
+- Defined in `ProjectZomboid64.json`: `[".", "projectzomboid.jar"]`. With PZFB 1.9 installed: `[".", "projectzomboid.jar", "pzfb/pzfb-boot-<version>.jar"]` and `"mainClass": "pzfb/Boot"`.
+- `"."` = PZ install directory. Before 42.22, class files here overrode jar contents. Since the jar is signed (42.22), a loose class in one of the jar's packages aborts the JVM. Loose classes in **new** packages still load (the jar has no such package).
 - PZ does NOT add mod directories to the classpath.
-- Workshop mod `.class` files (like MultiHitLimiter) replace vanilla classes in the `zombie/` package hierarchy. They work because they override existing classes at the same package path.
 
 ## Performance Expectations
 
@@ -317,14 +305,41 @@ In the repo, `./build.sh` does steps 1–3 into `build/` + `class_files/` (and `
 - For higher performance, `fbFill`-style direct ByteBuffer writes (no file I/O) could sustain 60fps easily.
 - A future `fbSetPixels(texture, luaTable)` or similar could bypass file I/O entirely if Kahlua can pass arrays to Java efficiently.
 
-## Distribution / Installation (Solved — v1.6.0, revised v1.7.3 and v1.8.0)
+## The loader (1.9.0) — why loose class files stopped working
 
-The patched `Color*.class` files (1.8.0: **10 files**, `Color.class` + 9 inner classes) must land in the PZ install directory at `<PZ>/zombie/core/`. PZ does NOT load .class files from mod directories — the classpath is `"."` (install dir) + `projectzomboid.jar` only, and a JVM restart is required to pick up new classes. User-facing walkthrough: `docs/INSTALL.md`.
+**PZ 42.22.2 (2026-11-09) signs `projectzomboid.jar`.** It contains `META-INF/PROJECTZ.SF` and `PROJECTZ.EC`, signed with jarsigner using SHA256withECDSA and a self-signed "CN=Project Zomboid, O=The Indie Stone" certificate (created 2026-10-14). `java.lang.ClassLoader.checkCerts` requires every class of one package to carry the same signers. So an unsigned `zombie/core/Color.class` from `"."` next to TIS-signed `zombie.core.*` from the jar throws `SecurityException: class "zombie.core.Color"'s signer information does not match ...`. In the real game this aborts boot in `Model.<clinit>` ← `MainScreenState.main`, and PZ's crash handler then tries to delete `options2.bin`. The new `zombie.core.IntegrityReport` is **report-only**: it adds `jar=tampered`, `classpath=N` or `agents=N` to `Core.getVersion()` (logs, the version watermark, `version.txt`). MP login compares `getGameAndBuildVersion()`, which carries no tag.
+
+**How 1.9.0 loads PZFB without touching the jar:**
+- `pzfb.Setup` changes the launcher config. In `ProjectZomboid64.json` (and `.site.json` if present), `"mainClass"` becomes `"pzfb/Boot"` and `"classpath"` gains `"pzfb/pzfb-boot-<version>.jar"`. The jar name changes per version, so a running game that holds the old jar open never blocks an update on Windows. The three Windows alternate launchers (`ProjectZomboid64.bat`, `...ShowConsole.bat`, `...OpenGLDebug64.bat`) get the same two changes on their `SET PZ_CLASSPATH=` line and on the `-cp %PZ_CLASSPATH% zombie.gameStates.MainScreenState` java lines (both, including the fallback line), but only when that layout is recognised.
+- `pzfb.Boot.main` runs first on the launcher's thread:
+  - It reads `<Zomboid>/Lua/pzfb_boot.txt` (`classDir=`, written by `PZFBInit.lua` at every load; `<Zomboid>` is computed like `ZomboidFileSystem.getCacheDir`, honouring `-cachedir=`).
+  - It reads the `Color*.dat` files there. If they are missing or invalid it uses the copy embedded in its jar (`pzfb/classes/`).
+  - It validates them: magic, `major <= 44 + Runtime.version().feature()`, and that `this_class` matches the file name.
+  - It defines them with `MethodHandles.privateLookupIn(zombie.core.Core, lookup()).defineClass(bytes)`: inner classes first, then `Color`. A Lookup-defined class gets the lookup class's protection domain, so no signer mismatch is possible.
+  - It writes `pzfb_boot_status.txt` and the `pzfb.boot` system property (`Color.fbBootInfo()`), then `MethodHandles.publicLookup().findStatic(MainScreenState, "main").invokeExact(args)`. That is the same thread and the same arguments, and exceptions propagate unwrapped.
+  - Every PZFB-side failure is caught: the game then starts with vanilla `Color`.
+- **Why not a Java agent.** `-javaagent` under PZ's Windows exe launcher fails: `instrument.dll` cannot find `jli.dll` (ZombieBuddy and Minidoracat both ship native loader DLLs because of this), and an unsigned DLL is blocked by Windows 11 Smart App Control, so the game would not start. Verified in the Linux launcher (`ProjectZomboid64`, disassembled): config precedence is `-pzexeconfig` > `ProjectZomboid64.site.json` (replaces, does not merge) > `ProjectZomboid64.json`. Command-line args before a `--` are appended as JVM options. The only special-cased `mainClass` is `zombie/network/GameServer`, which selects Steam server init, so our `mainClass` gets client init like `MainScreenState`. The in-game Host button (`CoopMaster`) starts `java ... zombie.network.GameServer` with the client's `java.class.path` and fixed options, so hosting never runs `pzfb.Boot`.
+- **Why not a custom system class loader** (`-Djava.system.class.loader`). With one in place, every `-javaagent` (ZombieBuddy on Linux, PZ_Optimization) aborts the JVM unless the loader implements `appendToClassPathForInstrumentation`.
+- **Self-test.** Before writing anything, Setup runs `jre64/bin/java -Dpzfb.boot.dryrun=1 -cp <resulting classpath> pzfb.Boot` in the game folder. The dry run defines the classes, initialises `Color`, calls `fbApiLevel`/`fbVersion`, checks that every defined class has the game jar's protection domain, and checks that every inner class passes `getNestHost() == Color`. That is the JVM's own nestmate validation, which the render-thread upload Runnable relies on when it calls Color's private `fbFreeNative`. Any failure means no changes.
+- **Failure modes.**
+  - A PZ update or Steam "Verify integrity of game files" restores the stock JSON and `.bat` files. The game then starts vanilla and the panel says "launcher settings were reset".
+  - If the `pzfb/` folder is deleted while the JSON still names `pzfb/Boot`, the launcher cannot find the main class and the game does not start. Steam "Verify" fixes it, and so does re-running the installer, which copies the jar again.
+  - Stray loose `Color*.class` files (re-copied by another mod's installer) are harmless while Boot runs, because its classes are already defined when the class path would be searched.
+- **PZ_Optimization** (its agent version, xD3I/PZ_Optimization on GitHub) edits only `classpath` and `vmArgs`, never `mainClass`. `AotCache.writeLauncher` keeps foreign classpath entries, and AOT mode stays off on a signed jar. ZombieBuddy edits only `vmArgs`.
+- **Testing note (not a PZFB bug).** At the main menu, PZ's background video (`title_screen_background.bik`, a 1920×1080 `glTexImage2D` per frame through the render queue) can build a backlog that never drains. `RenderThread.flushInvokeQueue` runs at most ~10 ms of queued jobs per render iteration, and the render loop is vsync-bound (30 Hz on a 29.97 Hz display). New textures queued behind the backlog never get created. In tests this hit PZ with and without PZFB's loader equally, and never with `doVideoEffects=false`.
+
+## Distribution / Installation (Solved — v1.6.0, revised v1.7.3, v1.8.0, v1.9.0)
+
+Since 1.9.0 nothing goes into `<PZ>/zombie/core/`. The install puts `pzfb/pzfb-boot-<version>.jar` + `pzfb/boot.properties` into the PZ install folder and changes the launcher files (see "The loader" above). PZ does not load Java classes from mod directories, and a JVM restart is required. User-facing walkthrough: `docs/INSTALL.md`.
 
 **How Workshop distribution works:**
-1. Steam Workshop **blocks uploads** of `.class`, `.bat`, `.sh`, and `.exe` files. The class files ship inside the mod as `42/media/pzfb/Color*.dat`.
-2. When the mod's Lua **loads** (1.8.0; previously at `OnGameStart`), `PZFBInit.lua` checks `Color.fbPing()`. If missing (or major.minor version-stale vs `mod.info`), it generates a platform-specific install script that copies the `.dat` files to `<PZ>/zombie/core/` renamed to `.class`, prints a full `[PZFB]` report to console.txt, and shows a panel pointing at the script — on the **main menu** (`OnMainMenuEnter`) and again when a game starts (`OnGameStart`), once per context per Lua environment.
-3. User runs the script and restarts PZ.
+1. Steam Workshop **blocks uploads** of `.class`, `.bat`, `.sh`, `.jar` and `.exe` files. The class files ship inside the mod as `42/media/pzfb/Color*.dat`, and the loader/installer jar as `42/media/pzfb/pzfb-boot.dat`.
+2. When the mod's Lua **loads**, `PZFBInit.lua`:
+   - writes `<Zomboid>/Lua/pzfb_boot.txt`;
+   - checks `Color.fbPing()` / `Color.fbBootInfo()`;
+   - reads `<Zomboid>/Lua/pzfb_boot_status.txt`.
+   If PZFB is inactive, stale, or loaded the pre-1.9 way (loose files, `fbBootInfo()` missing or `""`), it generates a platform-specific install script. The script copies `pzfb-boot.dat` to `<PZ>/pzfb/pzfb-setup.jar` and runs `jre64/bin/java -cp pzfb/pzfb-setup.jar pzfb.Setup install` from the PZ folder. PZFBInit also prints a full `[PZFB]` report to console.txt and shows a panel pointing at the script, on the **main menu** (`OnMainMenuEnter`) and again when a game starts (`OnGameStart`), once per context per Lua environment.
+3. The user runs the script and restarts PZ. Later PZFB updates take effect without reinstalling, because the loader reads the class files from the mod folder. A reinstall is only needed after a PZ update or file check resets the launcher, or when a PZFB update changes the loader itself.
 
 **When PZFB's Lua runs at all (verified in the 42.21 Java + B42 Lua; this explains the Oct 2026 "panel never appears" reports):**
 - `GameWindow.init` → `ZomboidFileSystem.loadMods("default")` → `LuaManager.init()` → `LuaManager.LoadDirBase()` loads `shared` then `client` Lua of the base game **and every mod in the main-menu list** → `OnGameBoot` → `MainScreenState.enter()` → `OnMainMenuEnter`. So a mod enabled in the main-menu list has its client Lua running at the main menu — which is why the panel can live there.
@@ -339,7 +354,7 @@ The patched `Color*.class` files (1.8.0: **10 files**, `Color.class` + 9 inner c
 
 **PZ_Optimization interaction (Workshop 3805285544, static analysis of its classes — nothing executed):**
 - It is 1193 loose class files copied into the game folder (same mechanism as PZFB) replacing ~190 game classes (`RenderThread`, `TextureID`, `SpriteRenderer`, `UIManager`, `UIElement`, `GameWindow`, `MainScreenState`, `LuaEventManager`, `KahluaTableImpl`, `LuaCompiler`, `MethodCaller`, `zombie/input/*` …) — but **not** `zombie/core/Color*`, so no file clash, and its "foreign file" logic only moves other mods' copies of classes *it* replaces.
-- Its `AotCache` (option "Warm-start cache (Java AOT)", on by default) rewrites `ProjectZomboid64.json`'s classpath to `[pzopt/aot/pzopt.jar, projectzomboid.jar]` **with `"."` removed**. Loose classes are only reachable if packed into `pzopt.jar`; it does include foreign loose classes, but the jar is rebuilt **one launch late** (fingerprint of each foreign file's size+mtime; a change triggers the build during that launch and takes effect on the next). So after installing/updating PZFB's class files the first launch still loads vanilla `Color` from the jar → "not installed" → user reinstalls → fingerprint changes → loop. Launching a second time without reinstalling works; turning the option off works. PZFB detects it via the Lua global `PzoptUpdateDialog` and says so (console + panel).
+- *(PZFB ≤ 1.8, loose class files only; PZ_Optimization's agent version keeps AOT off on a signed jar and never touches `mainClass`.)* Its `AotCache` (option "Warm-start cache (Java AOT)", on by default) rewrote `ProjectZomboid64.json`'s classpath to `[pzopt/aot/pzopt.jar, projectzomboid.jar]` **with `"."` removed**. Loose classes are only reachable if packed into `pzopt.jar`; it does include foreign loose classes, but the jar is rebuilt **one launch late** (fingerprint of each foreign file's size+mtime; a change triggers the build during that launch and takes effect on the next). So after installing/updating PZFB's class files the first launch still loads vanilla `Color` from the jar → "not installed" → user reinstalls → fingerprint changes → loop. Launching a second time without reinstalling works; turning the option off works. PZFB 1.8 detected it via the Lua global `PzoptUpdateDialog` and said so (removed in 1.9.0).
 - Its `UiRetained` (option "UI: reuse windows that mods draw in", on by default) keeps a window's last draw commands and replays them while "nothing can have changed" (no mouse/key/wheel, and the element's Lua-table write counter `KahluaTableImpl.pzoptWrites` unchanged). A PZFB panel issues the identical `drawTextureScaled` every frame while only texture pixels change → stale frame replayed = "laggy video". `PZFBInputPanel:prerender` writes `self._pzfbFrame = (self._pzfbFrame or 0) + 1` every frame so the counter changes; all PZVP/PZEMU/PZDOOM video panels are PZFBInputPanels. Unverified in game.
 - Its G1 tuning (`MaxTenuringThreshold=0` etc.) may also have aggravated 1.7's allocate-per-frame direct buffers; moot after the 1.8 memory model.
 
@@ -358,7 +373,7 @@ The patched `Color*.class` files (1.8.0: **10 files**, `Color.class` + 9 inner c
 - `ISButton` onclick handlers receive `(target, button, ...)` — target FIRST. Assuming button-first silently breaks handlers (a top-level panel has no `.parent`).
 - In a `.bat` `FOR` set, a **quoted** wildcard is taken literally (`for %%F in ("%DIR%\Color*.class")` matches nothing); `pushd` into the folder and use a bare wildcard, doing per-file work through `call :label "%%~fF"` (found under wine while rebuilding the repo installers for 1.8.0).
 - Wine's cmd only reaches a *pipe* with its output (not a file redirect) and `pause` hangs on `/dev/null` stdin — test runners use `echo | wine cmd /c call "<path>" 2>&1 | cat`.
-- **Uninstall:** Steam's "Verify integrity of game files" does **not** remove the class files (they are not in the game's manifest). Only the uninstall scripts or deleting `<PZ>/zombie/core/Color*.class` by hand does — earlier public advice saying otherwise was wrong.
+- **Uninstall (1.9.0+):** `pzfb.Setup uninstall` (or the repo `uninstall.sh/.bat`) reverts the launcher changes and deletes `pzfb/`. Steam's "Verify integrity of game files" also restores the launcher files (they *are* in the game's manifest); after that, delete `<PZ>/pzfb`. Steam's Verify does **not** remove the loose `<PZ>/zombie/core/Color*.class` files of PZFB ≤ 1.8, which are not in the manifest. Remove those by hand or with the uninstaller: on PZ 42.22+ they stop the game from starting.
 
 ## Input Capture System (v2.0 — Solved)
 
