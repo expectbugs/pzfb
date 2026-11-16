@@ -78,6 +78,19 @@ local function findDatDir()
     return nil
 end
 
+-- True when PZ loaded PZFB from a Workshop upload staging folder,
+-- <Zomboid>/Workshop/<item>/Contents/mods/<mod>. (A subscribed copy lives in
+-- .../steamapps/workshop/content/108600/..., lowercase, no "Contents/mods".)
+-- Plain substrings: neither contains a Lua pattern character.
+local function isStagedUploadCopy()
+    local modInfo = getModInfoByID("PZFB")
+    if not modInfo then return false end
+    local ok, d = pcall(function() return modInfo:getDir() end)
+    if not ok or not d then return false end
+    local p = string.gsub(tostring(d), "\\", "/")
+    return string.find(p, "/Workshop/") ~= nil and string.find(p, "/Contents/mods/") ~= nil
+end
+
 local function buildWindowsScriptLines(datDir, version)
     local L = {}
     local function add(s) table.insert(L, s) end
@@ -310,7 +323,15 @@ local function generateInstallScript()
     local result = { notes = notes }
 
     -- Tier 2: 42.20+ — the mod's common/ folder has no extension allowlist.
-    if getModFileWriter then
+    -- Never when PZ loaded PZFB from a Workshop UPLOAD folder
+    -- (<Zomboid>/Workshop/<item>/Contents/mods/PZFB — the mod author's staging
+    -- copy, which PZ prefers over the subscribed one): PZ's uploader refuses
+    -- .sh/.bat anywhere in Contents ("FileTypeNotAllowed"), so a script written
+    -- there would block the next upload. Tier 3 below still writes the .txt.
+    if isStagedUploadCopy() then
+        table.insert(notes, "Not written into the mod's common/ folder: PZ loaded PZFB from a Workshop upload folder,"
+            .. " and the Workshop uploader refuses .sh/.bat files")
+    elseif getModFileWriter then
         local ok, w = pcall(function() return getModFileWriter("PZFB", scriptName, true, false) end)
         if not ok then
             table.insert(notes, "getModFileWriter failed: " .. tostring(w))
